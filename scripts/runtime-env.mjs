@@ -30,7 +30,7 @@ export function readRuntimeEnv(environment) {
     throw new Error("AZURE_OPENAI_BASE_URL must be an HTTPS general gateway URL ending in /openai/v1.");
   }
   settings.AZURE_OPENAI_BASE_URL = settings.AZURE_OPENAI_BASE_URL.replace(/\/+$/, "");
-  settings.AZURE_OPENAI_DEPLOYMENT_NAME ||= "gpt-live-1";
+  settings.AZURE_OPENAI_DEPLOYMENT_NAME ||= "gpt-live-1.2";
   settings.AZURE_OPENAI_REASONING_DEPLOYMENT_NAME ||= "gpt-6-luna";
   return settings;
 }

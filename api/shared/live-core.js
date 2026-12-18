@@ -148,7 +148,7 @@ async function createLiveSession({ payload, env, signal }) {
   const prompts = buildPrompts(mode, settings, instructions);
   const tools = mode === "tutor" ? [learningCardTool] : mode === "interview" ? [interviewQuestionTool] : [];
   const session = {
-    model: env.AZURE_OPENAI_DEPLOYMENT_NAME?.trim() || "gpt-live-1",
+    model: env.AZURE_OPENAI_DEPLOYMENT_NAME?.trim() || "gpt-live-1.2",
     instructions: prompts.live,
     audio: { output: { voice } },
     delegation: {

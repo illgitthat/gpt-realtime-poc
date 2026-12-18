@@ -57,7 +57,7 @@ test("installed build tool loads local credentials and optional model overrides 
         const loaded = Object.fromEntries(Object.entries(bindings).map(([key, binding]) => [key, binding.value]));
         assert.deepEqual(loaded, expected, `${mode} must load .dev.vars without filtering`);
         const runtime = readRuntimeEnv(loaded);
-        assert.equal(runtime.AZURE_OPENAI_DEPLOYMENT_NAME, expected.AZURE_OPENAI_DEPLOYMENT_NAME || "gpt-live-1");
+        assert.equal(runtime.AZURE_OPENAI_DEPLOYMENT_NAME, expected.AZURE_OPENAI_DEPLOYMENT_NAME || "gpt-live-1.2");
         assert.equal(runtime.AZURE_OPENAI_REASONING_DEPLOYMENT_NAME, expected.AZURE_OPENAI_REASONING_DEPLOYMENT_NAME || "gpt-6-luna");
       }
     }
