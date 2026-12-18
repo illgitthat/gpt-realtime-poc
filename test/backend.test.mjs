@@ -29,7 +29,7 @@ test("Live negotiation uses APIM once, keeps credentials server-side, and restor
   const request = requests[0];
   assert.equal(request.url, "https://gateway.example/voice/openai/v1/live/sessions");
   assert.equal(request.init.headers["api-key"], "test-gateway-key");
-  assert.equal(request.body.session.model, "gpt-live-1");
+  assert.equal(request.body.session.model, "gpt-live-1.2");
   assert.equal(request.body.session.audio.output.voice, "marin");
   assert.equal(request.body.session.delegation.responses.model, "gpt-6-luna");
   assert.deepEqual(request.body.session.input, [
