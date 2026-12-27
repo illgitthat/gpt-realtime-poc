@@ -119,7 +119,7 @@ function getWebiqTool(env: LiveEnv) {
 }
 
 function localTime(timeZone: string): string {
-  const format = (zone: string) => new Intl.DateTimeFormat("en-US", { dateStyle: "full", timeStyle: "short", timeZone: zone }).format() + ` (${zone})`;
+  const format = (zone: string) => new Intl.DateTimeFormat("en-US", { dateStyle: "full", timeStyle: "short", timeZone: zone }).format(new Date()) + ` (${zone})`;
   try { return format(timeZone || "UTC"); } catch { return format("UTC"); }
 }
 

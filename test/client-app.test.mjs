@@ -286,3 +286,24 @@ test('clearing the transcript takes a second, confirming tap', async t => {
   await tap();
   assert.equal(storageMap.has(storageKey), false);
 });
+
+test('closing a page writes unsaved changes but leaves an unchanged conversation alone', async t => {
+  const { byId, storageMap, getPeer } = await bootApp(t, {
+    config: { preset: 'general', settings: {} }, history: [{ role: 'user', text: 'Hi' }],
+    hasStarted: true, savedAt: Date.now(), cards: [],
+  });
+  const before = storageMap.get(storageKey);
+  window.dispatchEvent(new Event('pagehide'));
+  assert.equal(storageMap.get(storageKey), before);
+
+  byId.get('continue-btn').click();
+  for (let i = 0; i < 8; i++) await flush();
+  const receive = event => getPeer().channel.dispatchEvent(Object.assign(new Event('message'), { data: JSON.stringify(event) }));
+  receive({ type: 'session.started' });
+  receive({ type: 'session.output_transcript.delta', delta: 'Last words', start_ms: 0, end_ms: 500 });
+  navigator.locks.request = () => new Promise(() => {}); // the page goes away before the lock is granted
+  document.visibilityState = 'hidden';
+  document.dispatchEvent(new Event('visibilitychange'));
+  window.dispatchEvent(new Event('pagehide'));
+  assert.equal(JSON.parse(storageMap.get(storageKey)).history.at(-1).text, 'Last words');
+});

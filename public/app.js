@@ -430,7 +430,7 @@ async function persist(action, value) {
 }
 
 function scheduleSave() {
-  historyDirty = true;
+  historyDirty = {};
   if (saveTimer || storageConflict) return;
   saveTimer = setTimeout(() => { saveTimer = null; void flushSave(); }, 500);
 }
@@ -439,8 +439,11 @@ function flushSave() {
   clearTimeout(saveTimer);
   saveTimer = null;
   if (!historyDirty || !config || storageConflict) return Promise.resolve();
-  historyDirty = false;
-  return persist('save', savedSnapshot());
+  // Stay dirty until the write lands, so pagehide can finish a queued save.
+  const change = historyDirty;
+  return persist('save', savedSnapshot()).then(saved => {
+    if (saved && historyDirty === change) historyDirty = false;
+  });
 }
 
 function restore() {
@@ -742,7 +745,7 @@ window.addEventListener('pagehide', () => {
   saveTimer = null;
   stopCallTimer();
   meter.stop();
-  try { if (config && !storageConflict) store.saveNow(savedSnapshot()); } catch { /* Storage is full or blocked. */ }
+  try { if (historyDirty && config && !storageConflict) store.saveNow(savedSnapshot()); } catch { /* Storage is full or blocked. */ }
   void live.stop({ immediate: true });
   destroySketch();
 });
