@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ConversationStore } from '../public/conversation-store.js';
+import { ConversationStore, storageKey } from '../public/conversation-store.js';
 
-const key = 'voice-chat.recent.v1';
+const key = storageKey;
 const value = (text = 'Hello') => ({
-  config: { mode: 'general' }, history: [{ role: 'user', text }], cards: [], hasStarted: true,
+  config: { preset: 'general' }, history: [{ role: 'user', text }], cards: [], hasStarted: true,
 });
 
 class Storage {

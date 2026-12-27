@@ -1,4 +1,4 @@
-export const storageKey = 'voice-chat.recent.v1';
+export const storageKey = 'live.session.v2';
 
 function snapshot(value) {
   const raw = JSON.stringify({ ...value, _revision: crypto.randomUUID() });
@@ -43,6 +43,12 @@ export class ConversationStore {
       if (this.#stale || this.#baseline == null) return false;
       return this.#write(saved);
     });
+  }
+
+  // For pagehide, where a queued save would never run.
+  saveNow(value) {
+    this.observe();
+    if (!this.#stale && this.#baseline != null) this.#write(snapshot(value));
   }
 
   clear() {

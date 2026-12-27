@@ -92,7 +92,7 @@ test('a brief assistant backchannel in a caption gap does not split an unfinishe
   conversation.append(fragment('user', ' 123 times 807. Give', 700, 1200));
   conversation.append(fragment('user', ' only the answer.', 1200, 1600));
   assert.equal(conversation.messages.length, 2);
-  assert.equal(conversation.messages[0].text, ' Please calculate 123 times 807. Give only the answer.');
+  assert.equal(conversation.messages[0].text, 'Please calculate 123 times 807. Give only the answer.');
   assert.equal(conversation.messages[1].text, 'Hey!');
 });
 
@@ -145,49 +145,76 @@ test('an oversized latest history message is clipped once at a Unicode codepoint
   }
 });
 
-const card = { purpose: 'practice', language: 'Chinese', term: '你好', reading: 'nǐ hǎo', meaning: 'Hello' };
-const call = args => ({ name: 'show_learning_card', arguments: JSON.stringify(args) });
+const card = {
+  kind: 'phrase', eyebrow: 'Ordering tea', title: '请给我一杯茶。',
+  reading: 'Qǐng gěi wǒ yì bēi chá.', body: 'Please give me a cup of tea.',
+  language: 'Chinese', sources: [],
+};
+const call = args => ({ name: 'show_card', arguments: JSON.stringify(args) });
 
-test('display tool returns success only after rendering validated native-script text', () => {
+test('show_card renders validated note, phrase, and prompt cards and sanitizes source URLs', () => {
   const rendered = [];
-  assert.deepEqual(runDisplayTool(call(card), 'tutor', value => rendered.push(value)), { shown: true });
+  assert.deepEqual(runDisplayTool(call(card), value => rendered.push(value)), { shown: true });
   assert.deepEqual(rendered, [card]);
+
+  const note = {
+    kind: 'note', eyebrow: 'Web summary', title: 'Seattle weather',
+    reading: '', body: 'Light rain, 54°F.', language: '',
+    sources: [
+      { label: 'NOAA', url: 'https://weather.gov/sew' },
+      { label: 'Bad JS', url: 'javascript:alert(1)' },
+      { label: 'Bad HTTP', url: 'http://example.com' },
+      { label: 'Creds', url: 'https://user:pass@example.com/a' },
+      { label: '', url: 'https://www.reuters.com/world' },
+    ],
+  };
+  assert.deepEqual(runDisplayTool(call(note), value => rendered.push(value)), { shown: true });
+  assert.deepEqual(rendered.at(-1).sources, [
+    { label: 'NOAA', url: 'https://weather.gov/sew' },
+  ]);
+
+  const fourValid = {
+    ...note,
+    sources: [
+      { label: '', url: 'https://www.reuters.com/world' },
+      { label: 'Docs', url: 'https://developers.openai.com/api' },
+    ],
+  };
+  assert.deepEqual(runDisplayTool(call(fourValid), value => rendered.push(value)), { shown: true });
+  assert.deepEqual(rendered.at(-1).sources, [
+    { label: 'reuters.com', url: 'https://www.reuters.com/world' },
+    { label: 'Docs', url: 'https://developers.openai.com/api' },
+  ]);
 });
 
-test('display tool rejects unknown names, wrong modes, invalid JSON and field types or lengths', () => {
+test('show_card rejects unknown tools, invalid JSON, empty titles, and oversized fields', () => {
   const rejected = [
-    { item: { name: 'web_search', arguments: '{}' }, mode: 'tutor' },
-    { item: call(card), mode: 'general' },
-    { item: { name: 'show_learning_card', arguments: '{' }, mode: 'tutor' },
-    ...Object.entries({ language: 80, term: 200, reading: 200, meaning: 400 }).map(([key, length]) => ({
-      item: call({ ...card, [key]: 'x'.repeat(length + 1) }), mode: 'tutor',
-    })),
-    { item: call({ ...card, term: {} }), mode: 'tutor' },
-    { item: call({ ...card, term: ' ' }), mode: 'tutor' },
-    { item: call({ ...card, purpose: 'note' }), mode: 'tutor' },
-    { item: call({ language: 'Chinese', term: '你好', reading: 'nǐ hǎo', meaning: 'Hello' }), mode: 'tutor' },
-    { item: call(null), mode: 'tutor' },
+    { name: 'web_search', arguments: '{}' },
+    { name: 'show_card', arguments: '{' },
+    call({ ...card, kind: 'chart' }),
+    call({ ...card, title: '   ' }),
+    call({ ...card, title: 'x'.repeat(241) }),
+    call({ ...card, body: 'x'.repeat(801) }),
+    call({ ...card, sources: 'https://example.com' }),
+    call(null),
   ];
-  for (const { item, mode } of rejected) {
-    const result = runDisplayTool(item, mode, () => assert.fail('Invalid tool must not render'));
+  for (const item of rejected) {
+    const result = runDisplayTool(item, () => assert.fail('Invalid tool must not render'));
     assert.equal(result.shown, false);
     assert.ok(result.error);
   }
 });
 
-test('renderer failures produce explicit failure output, never a false success', () => {
-  const result = runDisplayTool(call(card), 'tutor', () => { throw new Error('Display unavailable'); });
+test('renderer failures return an explicit error instead of false success', () => {
+  const result = runDisplayTool(call(card), () => { throw new Error('Display unavailable'); });
   assert.deepEqual(result, { shown: false, error: 'Could not display card: Display unavailable' });
 });
 
-test('interview questions render only valid question data in interview mode', () => {
-  const displayed = [];
-  const item = question => ({ name: 'show_interview_question', arguments: JSON.stringify({ question }) });
-  const render = question => displayed.push(question);
-  assert.deepEqual(runDisplayTool(item('  What did you learn?  '), 'interview', undefined, render), { shown: true });
-  assert.deepEqual(displayed, ['What did you learn?']);
-  for (const [question, mode] of [[' ', 'interview'], ['x'.repeat(601), 'interview'], [42, 'interview'], ['Question?', 'general'], ['Question?', 'tutor']]) {
-    assert.equal(runDisplayTool(item(question), mode, undefined, render).shown, false);
-  }
-  assert.equal(displayed.length, 1);
+test('a reply that quickly follows a typed note is filed after it', () => {
+  const conversation = new Conversation();
+  const say = (delta, start_ms, end_ms) => conversation.append({ type: 'session.output_transcript.delta', delta, start_ms, end_ms });
+  say('I see a triangle.', 0, 1000);
+  conversation.addLocal('user', 'What did I draw?');
+  say('You drew a triangle.', 1800, 2600);
+  assert.deepEqual(conversation.messages.map(message => message.text), ['I see a triangle.', 'What did I draw?', 'You drew a triangle.']);
 });
