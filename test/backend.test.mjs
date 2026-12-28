@@ -150,6 +150,21 @@ test("a visitor's sixth call in a minute is refused before a billable session is
   assert.equal(await connect("203.0.113.1"), 201);
 });
 
+test("a call-ended report logs only short, known fields and is limited per visitor", async t => {
+  const log = t.mock.method(console, "log", () => {});
+  const ctx = limiterContext();
+  const report = async () => (await worker.fetch(new Request("https://voice.example/ended", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason: "x".repeat(5000), transcript: "private words" }),
+  }), env, ctx)).status;
+  for (let i = 0; i < 5; i++) assert.equal(await report(), 204);
+  assert.equal(await report(), 429);
+  assert.equal(log.mock.callCount(), 5);
+  const logged = JSON.stringify(log.mock.calls[0].arguments);
+  assert.ok(logged.length < 500);
+  assert.equal(logged.includes("private words"), false);
+});
+
 test("readJsonRequest enforces strict size limit on streamed bodies", async () => {
   const big = JSON.stringify({ sdp, instructions: "x".repeat(132000) });
   await assert.rejects(

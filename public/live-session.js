@@ -2,6 +2,7 @@ import { recentHistory, runDisplayTool, validateCard } from './conversation.js';
 
 const noop = () => {};
 const IDLE_TIMEOUT_MS = 10 * 60 * 1000;
+const FILTERED = 'The content filter ended this call. You can continue, but the assistant won’t remember what was said before.';
 const VIDEO_SOURCES = { camera: 'camera', screen: 'screen', sketch: 'sketchpad' };
 
 function releaseVideo(share) {
@@ -19,11 +20,11 @@ export class LiveSession {
   constructor({
     audio, onState = noop, onTranscript = noop, onCard = noop, onError = noop,
     onActivity = noop, onPlayback = noop, onMute = noop, onVideo = noop,
-    onStreams = noop, onClosed = noop, onIdle = noop,
+    onStreams = noop, onClosed = noop, onIdle = noop, onFiltered = noop,
   }) {
     Object.assign(this, {
       audio, onState, onTranscript, onCard, onError,
-      onActivity, onPlayback, onMute, onVideo, onStreams, onClosed, onIdle,
+      onActivity, onPlayback, onMute, onVideo, onStreams, onClosed, onIdle, onFiltered,
     });
     this.connection = null;
     this.state = 'idle';
@@ -172,11 +173,13 @@ export class LiveSession {
       const sdp = c.peer.localDescription?.sdp;
       if (!sdp) throw new Error('The browser could not create a connection offer.');
       const timeout = this.later(c, () => this.fail(c, 'The server took too long to connect. Please try again.'), 25000);
+      const restored = recentHistory(history);
+      c.restored = restored.length;
       const response = await fetch('/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ...c.config, sdp, history: recentHistory(history),
+          ...c.config, sdp, history: restored,
           timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         }),
         signal: c.controller.signal,
@@ -193,6 +196,7 @@ export class LiveSession {
         throw new Error('The server returned an invalid session answer.');
       }
       c.sessionId = result.session.id;
+      c.connectedAt = performance.now();
       c.readyTimer = this.later(c, () => this.fail(c, c.sessionStarted
         ? 'The microphone did not become ready. Reconnect to try again.'
         : 'The live session did not become ready. Reconnect to try again.'), 20000);
@@ -318,15 +322,16 @@ export class LiveSession {
         this.finish(c, event.usage ?? null, true, reason);
         return;
       }
+      c.endReason = reason;
+      if (reason === 'content') c.filtered = true;
       const messages = {
         expired: 'This session reached its time limit. Continue when ready.',
-        content: 'The service ended this conversation. Start a new one when ready.',
         remote_hangup: 'The session ended on the service. Continue when ready.',
         connection_lost: 'The connection was lost. Reconnect to continue.',
       };
-      this.onError(messages[reason] || 'The session ended unexpectedly. Continue when ready.');
+      this.onError(c.filtered ? FILTERED : messages[reason] || 'The session ended unexpectedly. Continue when ready.');
       this.onClosed({ usage: event.usage ?? null, sessionId: c.sessionId, confirmed: true, reason });
-      this.cleanup(c, reason === 'connection_lost' || !reason ? 'error' : 'ended');
+      this.cleanup(c, !c.filtered && (reason === 'connection_lost' || !reason) ? 'error' : 'ended');
       return;
     }
     if (c.closing) return;
@@ -349,9 +354,17 @@ export class LiveSession {
       this.responseEvent(c, event);
       this.refreshIdleTimer(c);
     } else if (event.type === 'session.error') {
+      c.errorCode = event.error?.code;
+      if (c.errorCode === 'content_filter') c.filtered = true;
       this.fail(c, event.error?.message || event.message || 'The live session failed.');
     } else if (event.type === 'error') {
       const message = event.error?.message || event.message || 'The service rejected a command.';
+      c.errorCode = event.error?.code;
+      if (c.errorCode === 'content_filter') {
+        // The service normally closes right after this, but the connection can drop before it says so.
+        c.filtered = true;
+        this.later(c, () => { c.filtered = false; }, 5000);
+      }
       c.working.clear();
       this.#emitActivity(c);
       if (!c.sessionStarted) this.fail(c, message);
@@ -773,17 +786,29 @@ export class LiveSession {
 
   fail(c, message) {
     if (!this.isCurrent(c)) return;
-    this.onError(message);
+    c.endReason = message;
+    this.onError(c.filtered ? FILTERED : message);
     if (c.sessionStarted && !c.closing && c.channel?.readyState === 'open') {
       try { c.channel.send(JSON.stringify({ type: 'session.close' })); }
       catch (error) { this.onError(`${message} Session close could not be confirmed: ${error.message}`); }
     }
-    this.cleanup(c, c.closing ? 'ended' : 'error');
+    this.cleanup(c, c.closing || c.filtered ? 'ended' : 'error');
+  }
+
+  // Lets the server log say why a call ended. Never include what was said.
+  #reportEnd(c) {
+    if (!c.sessionId) return;
+    navigator.sendBeacon?.('/ended', new Blob([JSON.stringify({
+      session: c.sessionId, reason: c.endReason || 'user_or_idle', code: c.errorCode, filtered: Boolean(c.filtered),
+      connection: c.peer?.connectionState, seconds: Math.round((performance.now() - c.connectedAt) / 1000), restored: c.restored,
+    })], { type: 'application/json' }));
   }
 
   cleanup(c, state) {
     if (!this.isCurrent(c)) return;
     this.connection = null;
+    this.#reportEnd(c);
+    if (c.filtered) this.onFiltered();
     if (!c.closing) {
       void this.#detachVideo(c);
       this.onVideo(this.videoState);

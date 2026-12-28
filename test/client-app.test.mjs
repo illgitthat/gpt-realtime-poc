@@ -267,6 +267,52 @@ test('restoring saved conversation enables Continue and Start fresh actions', as
   assert.equal(byId.get('fresh-btn').hidden, false);
 });
 
+test('after the content filter ends a call, Continue leaves out the earlier messages', async t => {
+  const settle = async () => { for (let i = 0; i < 8; i++) await flush(); };
+  let saved;
+  const track = t => {
+    const connect = globalThis.fetch, sent = [];
+    t.mock.method(globalThis, 'fetch', (url, options) => {
+      sent.push(JSON.parse(options.body).history.map(message => message.text));
+      return connect();
+    });
+    return sent;
+  };
+  await t.test('when continuing', async t => {
+    const { byId, storageMap, getPeer } = await bootApp(t, {
+      config: { preset: 'general', settings: {} }, cards: [], hasStarted: true, savedAt: Date.now(),
+      history: [{ role: 'user', text: 'Hello' }, { role: 'assistant', text: 'Hi there!' }],
+    });
+    const sent = track(t);
+    const server = event => getPeer().channel.dispatchEvent(Object.assign(new Event('message'), { data: JSON.stringify(event) }));
+    const proceed = async () => {
+      byId.get('continue-btn').click();
+      await settle();
+      server({ type: 'session.started' });
+      await settle();
+    };
+    await proceed();
+    server({ type: 'error', error: { code: 'content_filter', message: 'Stopped due to moderation.' } });
+    getPeer().channel.dispatchEvent(new Event('close')); // dropped before session.closed arrived
+    assert.match(byId.get('notice').textContent, /content filter/);
+
+    await proceed();
+    server({ type: 'session.input_transcript.delta', delta: 'New topic', start_ms: 0, end_ms: 500 });
+    server({ type: 'session.closed', reason: 'expired' });
+    await proceed();
+    assert.deepEqual(sent, [['Hello', 'Hi there!'], [], ['New topic']]);
+    window.dispatchEvent(new Event('pagehide'));
+    saved = JSON.parse(storageMap.get(storageKey));
+  });
+  await t.test('after a reload', async t => {
+    const { byId } = await bootApp(t, saved);
+    const sent = track(t);
+    byId.get('continue-btn').click();
+    await settle();
+    assert.deepEqual(sent, [['New topic']]);
+  });
+});
+
 test('clearing the transcript takes a second, confirming tap', async t => {
   const { byId, storageMap } = await bootApp(t, {
     config: { preset: 'general', voice: 'auto', speechEagerness: 'auto', settings: {}, instructions: '' },
