@@ -17,8 +17,8 @@ export default defineConfig(({ mode }) => {
       assets: { htmlHandling: "auto-trailing-slash" },
       env: {
         ASSETS: bindings.assets(),
-        // Per visitor, per Cloudflare location. Namespaces are account-wide, so preview has its own.
-        CONNECT_LIMIT: bindings.rateLimit({ namespace: preview ? "8202" : "8201", simple: { limit: 5, period: 60 } }),
+        // Per visitor. Namespaces are account-wide, so preview has its own.
+        CONNECT_LIMIT: bindings.rateLimit({ namespace: preview ? "8202" : "8201", simple: { limit: 5, period: 60 }, scope: "global" }),
       },
       // cf has no --keep-vars flag; retain dashboard variables in production.
       ...(!preview ? {
