@@ -2,7 +2,10 @@ import { createLiveSession, errorResponse, readJsonRequest, RequestError, type L
 
 interface Env extends LiveEnv {
   ASSETS: Fetcher;
-  CONNECT_LIMIT: RateLimit;
+}
+
+interface Context {
+  exports: { CallLimiter: DurableObjectNamespace };
 }
 
 const corsHeaders = {
@@ -11,8 +14,27 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "Content-Type",
 };
 
+const CALLS_PER_MINUTE = 5;
+
+// One per visitor. Cloudflare's rate-limit binding counts per server, so new connections slip past it.
+export class CallLimiter {
+  ctx: DurableObjectState;
+  constructor(ctx: DurableObjectState) { this.ctx = ctx; }
+
+  async fetch(): Promise<Response> {
+    const { storage } = this.ctx;
+    const count = await storage.get<number>("count") ?? 0;
+    if (count >= CALLS_PER_MINUTE) return new Response(null, { status: 429 });
+    if (!count) await storage.setAlarm(Date.now() + 60_000);
+    await storage.put("count", count + 1);
+    return new Response(null, { status: 204 });
+  }
+
+  alarm() { return this.ctx.storage.deleteAll(); }
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: Context): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/connect") {
       const headers = { ...corsHeaders, "Cache-Control": "no-store" };
@@ -23,8 +45,9 @@ export default {
         });
       }
       try {
-        const { success } = await env.CONNECT_LIMIT.limit({ key: request.headers.get("CF-Connecting-IP") ?? "unknown" });
-        if (!success) throw new RequestError("Too many calls started. Wait a minute and try again.", 429);
+        const visitor = request.headers.get("CF-Connecting-IP") ?? "unknown";
+        const { ok } = await ctx.exports.CallLimiter.getByName(visitor).fetch(request.url);
+        if (!ok) throw new RequestError("Too many calls started. Wait a minute and try again.", 429);
         const payload = await readJsonRequest(request);
         const connection = await createLiveSession({ payload, env, signal: request.signal });
         return Response.json(connection, { status: 201, headers });

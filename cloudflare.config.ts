@@ -1,4 +1,4 @@
-import { bindings, defineConfig } from "cf/config";
+import { bindings, defineConfig, exports } from "cf/config";
 
 export default defineConfig(({ mode }) => {
   if (mode !== undefined && mode !== "production" && mode !== "preview") {
@@ -15,11 +15,8 @@ export default defineConfig(({ mode }) => {
       triggers: [],
       observability: { logs: { enabled: true, invocationLogs: true } },
       assets: { htmlHandling: "auto-trailing-slash" },
-      env: {
-        ASSETS: bindings.assets(),
-        // Per visitor. Namespaces are account-wide, so preview has its own.
-        CONNECT_LIMIT: bindings.rateLimit({ namespace: preview ? "8202" : "8201", simple: { limit: 5, period: 60 }, scope: "global" }),
-      },
+      env: { ASSETS: bindings.assets() },
+      exports: { CallLimiter: exports.durableObject({ storage: "sqlite" }) },
       // cf has no --keep-vars flag; retain dashboard variables in production.
       ...(!preview ? {
         unsafe: { metadata: { keep_bindings: ["secret_text", "secret_key", "plain_text", "json"] } },

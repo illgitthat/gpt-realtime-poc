@@ -1,15 +1,29 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import worker from "../src/worker.ts";
+import worker, { CallLimiter } from "../src/worker.ts";
 import { createLiveSession, readJsonRequest } from "../src/session.ts";
 
 const env = {
   AZURE_OPENAI_BASE_URL: "https://gateway.example/voice/openai/v1/",
   AZURE_OPENAI_API_KEY: "test-gateway-key",
   ASSETS: { fetch: async () => new Response("asset-ok") },
-  CONNECT_LIMIT: { limit: async () => ({ success: true }) },
 };
 const sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n";
+// Runs the real limiter on in-memory storage; expire() fires every alarm.
+function limiterContext() {
+  const limiters = new Map();
+  const getByName = name => {
+    if (!limiters.has(name)) {
+      const data = new Map();
+      limiters.set(name, new CallLimiter({ storage: {
+        get: async key => data.get(key), put: async (key, value) => { data.set(key, value); },
+        setAlarm: async () => {}, deleteAll: async () => data.clear(),
+      } }));
+    }
+    return limiters.get(name);
+  };
+  return { exports: { CallLimiter: { getByName } }, expire: () => Promise.all([...limiters.values()].map(limiter => limiter.alarm())) };
+}
 const answer = { session: { id: "live_test" }, transport: { type: "webrtc", sdp } };
 
 test("Live negotiation calls APIM once, keeps credentials server-side, and restores native-script history", async t => {
@@ -97,23 +111,23 @@ test("WebIQ MCP and optional INCLUDE_INPUT_AUDIO attach cleanly when configured"
 });
 
 test("Worker enforces method, content-type, payload validation, and upstream error redaction", async t => {
-  const get = await worker.fetch(new Request("https://voice.example/connect", { method: "GET" }), env);
+  const get = await worker.fetch(new Request("https://voice.example/connect", { method: "GET" }), env, limiterContext());
   assert.equal(get.status, 405);
 
   const wrongType = await worker.fetch(new Request("https://voice.example/connect", {
     method: "POST", headers: { "Content-Type": "application/json-patch+json" }, body: JSON.stringify({ sdp }),
-  }), env);
+  }), env, limiterContext());
   assert.equal(wrongType.status, 415);
 
   const badPreset = await worker.fetch(new Request("https://voice.example/connect", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sdp, preset: null }),
-  }), env);
+  }), env, limiterContext());
   assert.equal(badPreset.status, 400);
 
   t.mock.method(globalThis, "fetch", async () => new Response("internal secret stacktrace", { status: 500 }));
   const upstreamFail = await worker.fetch(new Request("https://voice.example/connect", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sdp }),
-  }), env);
+  }), env, limiterContext());
   assert.equal(upstreamFail.status, 502);
   const text = await upstreamFail.text();
   assert.equal(text.includes("internal secret stacktrace"), false);
@@ -122,14 +136,18 @@ test("Worker enforces method, content-type, payload validation, and upstream err
   assert.equal(await asset.text(), "asset-ok");
 });
 
-test("a visitor over the call limit is refused before a billable session is created", async t => {
+test("a visitor's sixth call in a minute is refused before a billable session is created", async t => {
   const upstream = t.mock.method(globalThis, "fetch", async () => Response.json(answer));
-  const connect = ip => worker.fetch(new Request("https://voice.example/connect", {
+  const ctx = limiterContext();
+  const connect = async ip => (await worker.fetch(new Request("https://voice.example/connect", {
     method: "POST", headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip }, body: JSON.stringify({ sdp }),
-  }), { ...env, CONNECT_LIMIT: { limit: async ({ key }) => ({ success: key !== "203.0.113.1" }) } });
-  assert.equal((await connect("203.0.113.1")).status, 429);
-  assert.equal(upstream.mock.callCount(), 0);
-  assert.equal((await connect("203.0.113.2")).status, 201);
+  }), env, ctx)).status;
+  for (let i = 0; i < 5; i++) assert.equal(await connect("203.0.113.1"), 201);
+  assert.equal(await connect("203.0.113.1"), 429);
+  assert.equal(upstream.mock.callCount(), 5);
+  assert.equal(await connect("203.0.113.2"), 201);
+  await ctx.expire();
+  assert.equal(await connect("203.0.113.1"), 201);
 });
 
 test("readJsonRequest enforces strict size limit on streamed bodies", async () => {
