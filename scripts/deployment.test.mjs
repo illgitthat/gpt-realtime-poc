@@ -15,6 +15,10 @@ const values = {
   AZURE_OPENAI_BASE_URL: "https://gateway.example.com/general/openai/v1/",
   AZURE_OPENAI_API_KEY: "test-only-placeholder",
 };
+const webiq = {
+  WEBIQ_API_KEY: "private-webiq-key",
+  WEBIQ_MCP_URL: "https://search.example.com/private-mcp",
+};
 const config = cloudflareConfig({ mode: "production", isPreview: false });
 const previewConfig = cloudflareConfig({ mode: "preview", isPreview: false });
 const previewOptions = {
@@ -86,6 +90,19 @@ test("deployment credentials reject empty, malformed, unexpected, or unsafe valu
   assert.throws(() => readRuntimeEnv({ ...values, AZURE_OPENAI_API_KEY: "line\nbreak" }));
 });
 
+test("WebIQ settings are optional and only clean HTTPS endpoints can be deployed", () => {
+  const defaults = readRuntimeEnv(values);
+  assert.ok(!("WEBIQ_API_KEY" in defaults) && !("WEBIQ_MCP_URL" in defaults));
+  assert.deepEqual(readRuntimeEnv({ ...values, WEBIQ_API_KEY: " ", WEBIQ_MCP_URL: "" }), defaults);
+  assert.deepEqual(readDeploymentEnv(JSON.stringify({ ...values, ...webiq }), "LIVE_PREVIEW_ENV"), { ...defaults, ...webiq });
+  for (const WEBIQ_MCP_URL of [
+    "invalid", "http://search.example/mcp", "https://user:pass@search.example/mcp",
+    "https://search.example/mcp?key=private", "https://search.example/mcp#fragment",
+  ]) {
+    assert.throws(() => readRuntimeEnv({ ...values, WEBIQ_MCP_URL }), /WEBIQ_MCP_URL/);
+  }
+});
+
 test("preview and production deploy code and secrets atomically with stdin-only runtime credentials", () => {
   for (const [deploy, options, target] of [
     [deployPreview, previewOptions, "preview"],
@@ -151,24 +168,29 @@ test("atomic deployment failures fail the workflow without a separate secret upl
 test("installed cf builds isolated targets with atomic stdin secrets without logging their values", {
   skip: process.platform === "win32",
 }, () => {
+  const settings = { ...values, ...webiq };
   for (const [deploy, options] of [[deployPreview, previewOptions], [deployProduction, productionOptions]]) {
     let calls = 0;
+    const secret = deploy === deployPreview ? "LIVE_PREVIEW_ENV" : "LIVE_PRODUCTION_ENV";
     deploy({
       ...options,
-      environment: { ...process.env, ...options.environment },
+      environment: { ...process.env, ...options.environment, ...webiq, [secret]: JSON.stringify(settings) },
       args: [...options.args, "--dry-run"],
       run: (command, args, spawnOptions) => {
         assert.ok(args.includes("--dry-run"), "This integration test must never deploy");
+        for (const name of Object.keys(webiq)) assert.ok(!(name in spawnOptions.env));
         calls += 1;
         const result = spawnSync(command, args, { ...spawnOptions, stdio: ["pipe", "pipe", "pipe"], encoding: "utf8" });
         const output = `${result.stdout}${result.stderr}`;
         assert.equal(result.status, 0, `cf must support --secrets-file /dev/stdin: ${output}`);
         assert.match(output, /--dry-run: exiting now/);
         assert.match(output, /AZURE_OPENAI_API_KEY/);
-        for (const value of Object.values(readRuntimeEnv(values))) {
+        assert.match(output, /WEBIQ_API_KEY/);
+        assert.match(output, /WEBIQ_MCP_URL/);
+        for (const value of Object.values(readRuntimeEnv(settings))) {
           assert.ok(!output.includes(value), "cf must hide supplied runtime values");
         }
-        const built = JSON.parse(readFileSync(new URL("../.cloudflare/output/v0/workers/default/worker.config.json", import.meta.url), "utf8"));
+        const built = JSON.parse(readFileSync(new URL("../.cloudflare/output/v1/workers/default/worker.config.json", import.meta.url), "utf8"));
         const preview = deploy === deployPreview;
         assert.equal(built.name, preview ? "gpt-realtime-poc-live-preview" : "gpt-realtime-poc");
         assert.deepEqual(built.domains, preview ? [] : ["voice.adamcbloom.com"]);
@@ -189,8 +211,6 @@ test("CLI guardrails reject branch production deployment and secret leaks withou
     ["deploy-preview.mjs", [], { LIVE_PREVIEW_ENV: "secret-sentinel-invalid-json" }],
     ["deploy-with-domain.mjs", ["--production"], { LIVE_PRODUCTION_ENV: JSON.stringify(values) }],
     ["deploy-with-domain.mjs", ["--production", "--env", "preview"], {}],
-    ["deploy-swa.mjs", ["--production"], { SWA_CLI_DEPLOYMENT_TOKEN: "test-only-placeholder" }],
-    ["setup-swa.mjs", [], {}],
   ];
   for (const [file, args, environment] of checks) {
     const result = spawnSync(process.execPath, [new URL(file, import.meta.url).pathname, ...args], {

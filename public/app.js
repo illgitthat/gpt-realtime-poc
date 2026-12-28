@@ -1,362 +1,405 @@
-import { Conversation, recentHistory, languageTag, validateLearningCard, validateInterviewQuestion } from './conversation.js';
+import { Conversation, recentHistory, validateCard, formatMarkdown } from './conversation.js';
 import { ConversationStore, storageKey } from './conversation-store.js';
-import { TranscriptFollower } from './transcript-scroll.js';
 import { LiveSession } from './live-session.js';
+import { AudioMeter } from './audio-meter.js';
+import { Sketchpad } from './sketchpad.js';
+import { populateVoiceSelect, VALID_VOICES } from './voices.js';
+import {
+  $, formatElapsed, setOrbLevels, renderCardSurface, renderTranscriptFeed,
+  renderPresetIndicators, renderVisualChrome, renderSketchState,
+} from './ui.js';
 
-const $ = id => document.getElementById(id);
-const storageRetentionMs = 30 * 24 * 60 * 60 * 1000;
-const voices = new Set([
-  'marin', 'quartz', 'ripple', 'vesper', 'willow', 'stone', 'gleam',
-  'meridian', 'bossa', 'tempo', 'beacon', 'delta', 'cinder',
-]);
+const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const CONFLICT_MSG = 'Saved history changed in another tab. Reload to use the latest saved conversation.';
+const PREVIEW_NOTICE = 'Preview unavailable · still sharing.';
+
 const store = new ConversationStore();
-const follower = new TranscriptFollower({
-  feed: $('transcript'), controls: document.querySelector('.controls'), button: $('latest'),
+const meter = new AudioMeter({
+  onLevel(levels) {
+    setOrbLevels(live.state === 'active' ? levels : { user: 0, assistant: 0, speaker: 'idle' });
+  },
 });
-let mode = 'general';
+
+let preset = 'general';
 let config = null;
 let conversation = new Conversation();
 let cards = [];
-let interviewQuestion = '';
-let focusVisible = false;
-let focusContent = '';
-let focusScrollFrame = null;
+let activeCard = null;
+let sketchpad = null;
+let activity = { working: false, label: '' };
 let hasStarted = false;
 let resetting = false;
 let storageFailed = false;
 let restoreFailed = false;
 let storageConflict = false;
 let historyDirty = false;
-let assistantWorking = false;
-let saveTimer;
-let generation = 0;
+let lastVisualNotice = '';
+let saveTimer = null;
+let callTimer = null;
+let callStartedAt = 0;
 let restoredCount = 0;
-const conflictMessage = 'Saved history changed in another tab. This tab will not overwrite it. Reload to use the latest saved conversation.';
-const messageNodes = new Map();
-let cardNodes = new WeakMap();
+let generation = 0;
+let focusLost = false;
 
-function recentCards(values) {
-  let questionKept = false;
-  let practiceKept = 0;
-  return [...values].reverse().filter(card => {
-    if (card.purpose === 'question') {
-      if (questionKept) return false;
-      questionKept = true;
-      return true;
-    }
-    if (practiceKept >= 6) return false;
-    practiceKept++;
-    return true;
-  }).reverse();
-}
-
-function showNotice(message) {
+function showNotice(message, visual = false) {
+  lastVisualNotice = visual ? message : '';
   $('notice').textContent = message;
   $('notice').hidden = !message;
 }
 
-function textElement(tag, className, text) {
-  const element = document.createElement(tag);
-  element.className = className;
-  element.textContent = text;
-  return element;
+function readConfig() {
+  const settings = preset === 'tutor'
+    ? { language: $('language').value.trim(), supportLanguage: $('support-language').value.trim(), level: $('level').value }
+    : preset === 'interview'
+      ? { role: $('role').value.trim(), interviewStyle: $('interview-style').value }
+      : {};
+  return {
+    preset,
+    voice: $('voice').value || 'auto',
+    speechEagerness: $('speech-eagerness').value || 'auto',
+    settings,
+    instructions: $('instructions').value.trim(),
+  };
+}
+
+function applyConfig(value) {
+  const savedPreset = value?.preset ?? value?.mode;
+  if (!value || !['general', 'tutor', 'interview'].includes(savedPreset)) {
+    throw new Error('Saved settings are invalid.');
+  }
+  selectPreset(savedPreset);
+  const settings = value.settings || {};
+  $('language').value = typeof settings.language === 'string' ? settings.language.slice(0, 80) : '';
+  $('support-language').value = typeof settings.supportLanguage === 'string' ? settings.supportLanguage.slice(0, 80) : '';
+  $('level').value = ['Beginner', 'Intermediate', 'Advanced'].includes(settings.level) ? settings.level : '';
+  $('role').value = typeof settings.role === 'string' ? settings.role.slice(0, 160) : '';
+  $('interview-style').value = settings.interviewStyle === 'simulation' ? 'simulation' : 'practice';
+  $('voice').value = VALID_VOICES.has(value.voice) ? value.voice : 'auto';
+  $('speech-eagerness').value = ['auto', 'low', 'medium', 'high'].includes(value.speechEagerness) ? value.speechEagerness : 'auto';
+  $('instructions').value = typeof value.instructions === 'string' ? value.instructions.slice(0, 4000) : '';
+  return readConfig();
+}
+
+function selectPreset(next) {
+  preset = next;
+  populateVoiceSelect($('voice'), preset);
+  renderPresetIndicators(preset, readConfig().settings);
+}
+
+function canContinue() {
+  return conversation.messages.length > 0 || cards.length > 0;
+}
+
+function startCallTimer() {
+  stopCallTimer();
+  callStartedAt = Date.now();
+  $('status-timer').textContent = '00:00';
+  $('status-timer').hidden = false;
+  callTimer = setInterval(() => {
+    $('status-timer').textContent = formatElapsed(Math.floor((Date.now() - callStartedAt) / 1000));
+  }, 1000);
+}
+
+function stopCallTimer() {
+  clearInterval(callTimer);
+  callTimer = null;
+  $('status-timer').hidden = true;
+}
+
+async function playPreview() {
+  const preview = $('visual-preview');
+  const stream = preview.srcObject;
+  try {
+    await preview.play();
+    if (preview.srcObject === stream && lastVisualNotice === PREVIEW_NOTICE) showNotice('');
+  } catch (error) {
+    if (preview.srcObject === stream && error?.name !== 'AbortError') showNotice(PREVIEW_NOTICE, true);
+  }
 }
 
 const live = new LiveSession({
   audio: $('remote-audio'),
   onState(state) {
-    if (state === 'active' && !hasStarted) {
-      hasStarted = true;
-      scheduleSave();
+    if (state === 'active') {
+      if (!hasStarted) {
+        hasStarted = true;
+        scheduleSave();
+      }
+      if (!callTimer) startCallTimer();
+    } else if (['idle', 'ended', 'error', 'closing'].includes(state)) {
+      stopCallTimer();
+      meter.stop();
+      $('note-form').hidden = true;
+      $('note-btn').setAttribute('aria-pressed', 'false');
     }
-    renderControls();
-    if (state === 'active') followTranscript();
-    else if (['ended', 'error', 'closing'].includes(state)) follower.changed(false);
+    render();
   },
   onTranscript(event) {
     if (!conversation.append(event)) return;
-    renderTranscript();
+    if (conversation.messages.length === 1) render();
+    renderFeedAndCaption();
     scheduleSave();
   },
   onCard(card) {
-    cards = recentCards([...cards, {
-      ...card, purpose: card.purpose || 'practice',
-      afterId: conversation.messages.at(-1)?.id ?? null,
-    }]);
-    renderTranscript();
+    const stamped = { ...card, afterId: conversation.messages.at(-1)?.id ?? null };
+    cards = [...cards.slice(-19), stamped];
+    activeCard = stamped;
+    $('card-announcement').textContent = `New card: ${stamped.title}`;
+    renderFeedAndCaption();
+    render();
     scheduleSave();
   },
-  onQuestion(question) {
-    interviewQuestion = question;
-    renderControls();
-    scheduleSave();
+  onError(message) {
+    showNotice(message, /\b(camera|screen|video|sketch)\b/i.test(message));
   },
-  onError: showNotice,
-  onWorking(working) {
-    assistantWorking = working;
-    renderControls();
+  onActivity(next) {
+    activity = next;
+    render();
   },
   onPlayback(blocked) { $('resume-audio').hidden = !blocked; },
-  onMute() { renderControls(); },
+  onVideo() { render(); },
+  onMute() { render(); },
+  onStreams({ local, remote }) {
+    if (local || remote) meter.attach({ local, remote });
+    else meter.stop();
+  },
   onClosed({ confirmed }) {
-    if (!confirmed) console.warn('Voice session ended without final usage confirmation.');
+    if (!confirmed) console.warn('Live session closed without final usage confirmation.');
   },
   onIdle() {
-    showNotice('Conversation ended after 10 minutes of inactivity.');
+    showNotice('Session ended after 10 minutes of inactivity.');
     void flushSave();
   },
 });
 
-function chooseMode(next) {
-  mode = next;
-  document.querySelectorAll('[data-mode]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.mode === mode)));
-  $('tutor-settings').hidden = mode !== 'tutor';
-  $('interview-settings').hidden = mode !== 'interview';
+function renderFeedAndCaption() {
+  // A closed drawer is rendered when opened; an empty feed always is, so cleared text leaves the DOM.
+  if ($('transcript-dialog').open || !(conversation.messages.length || cards.length)) renderTranscriptFeed(conversation.messages, cards);
+  renderCaption();
 }
 
-function readConfig() {
-  const settings = mode === 'tutor'
-    ? { language: $('language').value.trim(), supportLanguage: $('support-language').value.trim(), level: $('level').value }
-    : mode === 'interview' ? { role: $('role').value.trim(), interviewStyle: $('interview-style').value } : {};
-  return { mode, voice: $('voice').value, settings, instructions: $('instructions').value.trim() };
+function renderCaption() {
+  const last = conversation.messages.at(-1);
+  const caption = $('live-caption');
+  // Presets open with a question of their own.
+  caption.textContent = last?.text ?? (preset === 'general' ? 'Go ahead, I’m listening.' : '');
+  caption.dataset.role = last?.role ?? 'user';
+  caption.hidden = document.body.dataset.phase !== 'live';
 }
 
-function applyConfig(value) {
-  if (!value || !['general', 'tutor', 'interview'].includes(value.mode)) throw new Error('Saved conversation settings are invalid.');
-  chooseMode(value.mode);
-  const settings = value.settings || {};
-  for (const [id, key, limit] of [['language', 'language', 80], ['support-language', 'supportLanguage', 80], ['role', 'role', 160]]) {
-    $(id).value = typeof settings[key] === 'string' ? settings[key].slice(0, limit) : '';
-  }
-  $('level').value = ['Beginner', 'Intermediate', 'Advanced'].includes(settings.level) ? settings.level : '';
-  $('interview-style').value = settings.interviewStyle === 'simulation' ? 'simulation' : 'practice';
-  $('voice').value = voices.has(value.voice) ? value.voice : 'marin';
-  $('instructions').value = typeof value.instructions === 'string' ? value.instructions.slice(0, 4000) : '';
-  return readConfig();
-}
-
-function canContinue() {
-  return Boolean(config && conversation.messages.length &&
-    JSON.stringify(readConfig()) === JSON.stringify(config));
-}
-
-function setFocusText(id, text) {
-  if ($(id).textContent !== text) $(id).textContent = text;
-}
-
-function revealFocus() {
-  if (focusScrollFrame !== null) return;
-  // A collapsed transcript can leave its old scroll offset above the new card.
-  focusScrollFrame = window.requestAnimationFrame(() => {
-    focusScrollFrame = null;
-    if (!focusVisible || $('transcript-panel').open || $('settings-dialog').open) return;
-    const header = document.querySelector('.header');
-    const viewportTop = window.visualViewport?.offsetTop || 0;
-    const viewportBottom = viewportTop + (window.visualViewport?.height || window.innerHeight);
-    const top = Math.max(viewportTop, header.offsetHeight, header.getBoundingClientRect().bottom) + 8;
-    const controlsTop = document.querySelector('.controls').getBoundingClientRect().top;
-    const bottom = Math.min(viewportBottom, controlsTop > top ? controlsTop : viewportBottom) - 8;
-    const target = $('focus-panel');
-    const bounds = target.getBoundingClientRect();
-    if (bounds.top < top || bounds.bottom > bottom) {
-      target.style.scrollMarginTop = `${top}px`;
-      target.scrollIntoView({ block: 'start', behavior: 'instant' });
-    }
-  });
-}
-
-function renderFocus() {
-  const card = mode === 'tutor' && config?.mode === mode ? cards.at(-1) : null;
-  const question = mode === 'interview' && config?.mode === mode ? interviewQuestion : '';
-  const wasVisible = focusVisible;
-  const content = card ? JSON.stringify([card.purpose, card.context, card.language, card.term, card.reading, card.meaning]) : question;
-  const changed = content !== focusContent;
-  focusContent = content;
-  focusVisible = Boolean(card || question);
-  document.body.dataset.focus = String(focusVisible);
-  document.body.dataset.focusKind = focusVisible ? mode : '';
-  $('focus-panel').hidden = !focusVisible;
-  $('transcript-summary').hidden = !focusVisible;
-  if (focusVisible && !wasVisible) {
-    $('transcript-panel').open = !follower.following;
-    follower.changed(false);
-  } else if (!focusVisible) {
-    $('transcript-panel').open = true;
-  }
-  const active = live.state === 'active';
-  const practice = active && !live.muted;
-  const tutorQuestion = card?.purpose === 'question';
-  setFocusText('focus-label', card
-    ? tutorQuestion ? (active ? 'Answer this' : 'Previous question') : (practice ? 'Say this' : 'Practice phrase')
-    : active ? 'Current question' : 'Previous question');
-  setFocusText('focus-context', card ? (card.context || card.language)
-    : question ? (config.settings.interviewStyle === 'simulation' ? 'Interview simulation' : 'Interview practice') : '');
-  setFocusText('focus-title', card?.term || question);
-  $('focus-title').lang = card ? languageTag(card.language) : '';
-  setFocusText('focus-reading', card?.reading || '');
-  setFocusText('focus-meaning', card?.meaning || '');
-  $('focus-reading').hidden = !card?.reading;
-  $('focus-meaning').hidden = !card?.meaning;
-  $('focus-meaning').lang = languageTag(config?.settings?.supportLanguage || '');
-  $('repeat-phrase').hidden = !card || tutorQuestion;
-  $('repeat-phrase').disabled = !active;
-  $('repeat-phrase').title = active ? '' : 'Start or continue the tutor to hear this phrase.';
-  if (focusVisible && (!wasVisible || changed) && !$('transcript-panel').open) {
-    follower.cancel();
-    revealFocus();
-  }
-  if (!focusVisible && focusScrollFrame !== null) {
-    window.cancelAnimationFrame(focusScrollFrame);
-    focusScrollFrame = null;
-  }
-}
-
-function followTranscript() {
-  follower.changed(Boolean(live.connection && !live.connection.closing && $('transcript-panel').open));
-}
-
-function renderControls() {
+function render() {
+  const focused = document.activeElement;
   const state = live.state;
+  const video = live.videoState;
   const busy = Boolean(live.connection);
-  const ready = busy && ['active', 'disconnected'].includes(state);
-  const settling = state === 'permission' || state === 'connecting';
-  const settingsLocked = busy && state !== 'closing';
-  const hasContent = conversation.messages.length > 0 || cards.length > 0 || Boolean(interviewQuestion);
+  const isLive = busy && ['active', 'disconnected'].includes(state);
+  const isConnecting = state === 'permission' || state === 'connecting' || state === 'closing';
+  const hasHistory = conversation.messages.length > 0 || cards.length > 0;
   const resumable = canContinue();
-  const reconnect = state === 'error' && resumable;
-  const continuation = !busy && resumable && !reconnect;
+  const offline = navigator.onLine === false;
+
+  const phase = isLive ? 'live' : isConnecting ? 'connecting' : state === 'error' ? 'error' : hasHistory ? 'ended' : 'idle';
+  document.body.dataset.phase = phase;
   document.body.dataset.state = state;
-  document.body.dataset.listening = String(state === 'active' && !live.muted);
-  document.body.dataset.sessionLocked = String(settingsLocked);
-  document.body.dataset.launch = String(!hasContent && (!busy || settling));
-  document.body.dataset.choice = String(continuation || reconnect);
-  const statuses = {
-    idle: hasContent ? 'Ready for a new conversation' : 'Ready when you are',
-    permission: 'Allow microphone access…', connecting: 'Connecting…',
-    active: live.muted ? 'Mic muted' : 'Listening',
-    disconnected: 'Connection interrupted…', closing: 'Finishing…',
-    ended: 'Ready for a new conversation', error: 'Connection needs attention',
+
+  // Top bar & live status pill
+  const statusPill = $('live-status');
+  statusPill.hidden = !isLive && !isConnecting;
+  const statusLabels = {
+    permission: 'Allow microphone…',
+    connecting: 'Connecting…',
+    closing: 'Finishing…',
+    disconnected: 'Reconnecting…',
+    active: activity.working ? activity.label : live.muted ? 'Mic muted' : 'Listening',
   };
-  $('status-text').textContent = statuses[state] || 'Ready when you are';
-  $('session-status').hidden = !ready && state !== 'error';
-  $('working').hidden = !assistantWorking || state !== 'active';
-  $('welcome').hidden = hasContent || ready;
-  const descriptions = {
-    general: 'Talk about anything.',
-    tutor: 'Practice a language at your pace.',
-    interview: 'Practice your next interview.',
-  };
-  $('welcome-description').textContent = descriptions[mode];
-  $('welcome-description').hidden = busy;
-  renderFocus();
-  $('conversation-heading').hidden = busy || !hasContent || focusVisible;
-  $('start').hidden = busy && !settling && state !== 'closing';
-  $('start').disabled = resetting || busy || navigator.onLine === false;
-  const startLabel = settling || state === 'closing' ? statuses[state]
-    : reconnect ? 'Reconnect' : hasContent || hasStarted ? 'Start new conversation' : 'Start conversation';
-  $('start-label').textContent = startLabel;
-  $('start').setAttribute('aria-label', startLabel);
-  $('start').setAttribute('aria-busy', String(settling || state === 'closing'));
-  $('continue').hidden = !continuation;
-  $('continue').disabled = resetting || navigator.onLine === false;
-  $('fresh').hidden = !reconnect;
-  $('fresh').disabled = resetting || navigator.onLine === false;
-  $('end').hidden = !busy || state === 'closing';
-  $('end-label').textContent = ready ? 'End' : 'Cancel';
-  $('end').setAttribute('aria-label', ready ? 'End conversation' : 'Cancel connection');
-  $('mute').hidden = !ready;
-  $('mute').disabled = state !== 'active';
-  $('mute').setAttribute('aria-pressed', String(live.muted));
-  $('settings').disabled = settingsLocked || resetting;
-  document.querySelectorAll('[data-mode]').forEach(button => {
-    button.disabled = settingsLocked || resetting;
-    button.title = settingsLocked ? 'End the conversation to change mode.' : '';
-  });
-  const settingsTitles = { general: 'Conversation settings', tutor: 'Language tutor settings', interview: 'Interview settings' };
-  $('settings-title').textContent = settingsTitles[mode];
-  $('settings-summary').textContent = mode === 'tutor'
-    ? ($('language').value.trim() || 'Language & level')
-    : mode === 'interview' ? ($('role').value.trim() || 'Role & interview style') : 'Voice & instructions';
-  $('open-settings').disabled = resetting;
-  $('open-settings').setAttribute('aria-label', settingsTitles[mode]);
-  $('settings-lock-note').hidden = !settingsLocked;
-  $('conversation-actions').hidden = !hasContent && !restoreFailed;
-  $('delete').disabled = resetting || state === 'closing';
-  $('export').disabled = !hasContent;
-  $('control-note').textContent = navigator.onLine === false ? 'You’re offline. Reconnect when your network returns.' : '';
-  $('control-note').hidden = !$('control-note').textContent;
+  $('status-text').textContent = statusLabels[state] || 'Ready';
+
+  // Preview stream binding
+  const preview = $('visual-preview');
+  const previewStream = video.active && video.source !== 'sketch' ? video.stream : null;
+  if (lastVisualNotice && preview.srcObject !== previewStream) showNotice('');
+  if (preview.srcObject !== previewStream) {
+    preview.srcObject = previewStream;
+    if (previewStream) void playPreview();
+  }
+  renderVisualChrome(video);
+  renderCardSurface(activeCard, { activeSession: state === 'active' });
+
+  // Hero & orb state
+  const orbBtn = $('orb-button');
+  orbBtn.disabled = resetting || offline || isLive || isConnecting;
+  orbBtn.setAttribute('aria-label', isLive ? 'In a call' : isConnecting ? 'Connecting' : resumable ? 'Continue conversation' : 'Start conversation');
+
+  $('hero-copy').hidden = isLive;
+  if (state === 'permission') {
+    $('hero-title').textContent = 'Allow microphone';
+    $('hero-subtitle').textContent = 'Grant access to begin talking.';
+  } else if (state === 'connecting') {
+    $('hero-title').textContent = 'Connecting…';
+    $('hero-subtitle').textContent = 'Opening live audio and vision.';
+  } else if (state === 'closing') {
+    $('hero-title').textContent = 'Finishing…';
+    $('hero-subtitle').textContent = 'Saving conversation details.';
+  } else if (state === 'error' && resumable) {
+    $('hero-title').textContent = 'Connection paused';
+    $('hero-subtitle').textContent = 'Reconnect to continue where you left off.';
+  } else if (resumable) {
+    $('hero-title').textContent = 'Ready to continue';
+    $('hero-subtitle').textContent = 'Pick up your conversation or start fresh.';
+  } else {
+    $('hero-title').textContent = 'Tap to talk';
+    const subtitles = {
+      general: 'Speak naturally, or share your camera, screen, or a sketch.',
+      tutor: 'Practice speaking, reading, or writing with native feedback.',
+      interview: 'Talk through answers or sketch architecture on the canvas.',
+    };
+    $('hero-subtitle').textContent = subtitles[preset];
+  }
+
+  const showPresetUi = !busy && !isConnecting;
+  $('preset-chips').hidden = !showPresetUi || Boolean(activeCard);
+  renderPresetIndicators(preset, readConfig().settings);
+  if (!showPresetUi || activeCard) $('preset-detail-chip').hidden = true;
+  $('preset-pill').disabled = resetting;
+
+  renderCaption();
+
+  // Bottom dock controls
+  const showChoice = !busy && !isConnecting && resumable;
+  $('idle-actions').hidden = !showChoice;
+  $('continue-btn').hidden = !showChoice;
+  $('continue-btn').textContent = state === 'error' ? 'Reconnect' : 'Continue';
+  $('continue-btn').disabled = resetting || offline;
+  $('fresh-btn').hidden = !showChoice;
+  $('fresh-btn').disabled = resetting || offline;
+
+  $('connecting-actions').hidden = !isConnecting || state === 'closing';
+
+  $('live-dock').hidden = !isLive;
+  $('mute-btn').disabled = state !== 'active';
+  $('mute-btn').setAttribute('aria-pressed', String(live.muted));
+  $('mute-btn').setAttribute('aria-label', live.muted ? 'Unmute microphone' : 'Mute microphone');
+  $('mute-label').textContent = live.muted ? 'Unmute' : 'Mute';
+
+  const canCamera = video.available && typeof navigator.mediaDevices?.getUserMedia === 'function';
+  const canScreen = video.available && typeof navigator.mediaDevices?.getDisplayMedia === 'function';
+  const canSketch = video.available && (typeof HTMLCanvasElement === 'undefined' || typeof $('sketchpad')?.captureStream === 'function');
+
+  $('camera-btn').hidden = !canCamera && !video.available;
+  // A picker that never answers must not lock sharing, so its own button cancels it.
+  const waiting = video.source === video.pending ? null : video.pending;
+  $('camera-label').textContent = waiting === 'camera' ? 'Cancel' : 'Camera';
+  $('screen-label').textContent = waiting === 'screen' ? 'Cancel' : 'Screen';
+  $('camera-btn').setAttribute('aria-label', waiting === 'camera' ? 'Cancel camera request' : 'Share camera');
+  $('screen-btn').setAttribute('aria-label', waiting === 'screen' ? 'Cancel screen request' : 'Share screen');
+  $('camera-btn').disabled = !canCamera || (video.busy && waiting !== 'camera') || state !== 'active';
+  $('camera-btn').setAttribute('aria-pressed', String(video.source === 'camera'));
+
+  $('screen-btn').hidden = typeof navigator.mediaDevices?.getDisplayMedia !== 'function';
+  $('screen-btn').disabled = !canScreen || (video.busy && waiting !== 'screen') || state !== 'active';
+  $('screen-btn').setAttribute('aria-pressed', String(video.source === 'screen'));
+
+  $('sketch-btn').disabled = !canSketch || video.busy || state !== 'active';
+  $('sketch-btn').setAttribute('aria-pressed', String(video.source === 'sketch'));
+
+  $('note-btn').disabled = state !== 'active';
+  $('end-btn').disabled = state === 'closing';
+
+  // Settings lock & drawer actions
+  const locked = busy && state !== 'closing';
+  $('settings-fieldset').disabled = locked || resetting;
+  $('settings-lock-note').hidden = !locked;
+  $('export-btn').disabled = !hasHistory;
+  $('delete-btn').disabled = (!hasHistory && !restoreFailed) || resetting || state === 'closing';
+  $('offline-note').hidden = !offline;
   $('context-note').hidden = state !== 'active' || !restoredCount;
-  $('context-note').textContent = restoredCount ? `Recent context restored (${restoredCount} messages).` : '';
+  $('context-note').textContent = restoredCount ? `Restored ${restoredCount} recent messages.` : '';
+
+  // Keep keyboard users in place when the control they used goes away.
+  if (focused && focused !== document.body) focusLost = focused.disabled || !focused.getClientRects().length;
+  if (focusLost) {
+    const target = $(isLive ? 'mute-btn' : isConnecting ? 'cancel-btn' : resumable ? 'continue-btn' : 'orb-button');
+    target.focus();
+    focusLost = document.activeElement !== target; // nothing is focusable while a call is closing
+  }
 }
 
-function renderCard(card) {
-  let article = cardNodes.get(card);
-  if (article) return article;
-  article = textElement('article', 'learning-card', '');
-  article.setAttribute('aria-label', card.purpose === 'question' ? 'Tutor question' : 'Learning card');
-  article.append(textElement('span', 'card-language', card.language));
-  const term = textElement('p', 'card-term', card.term);
-  const tag = languageTag(card.language);
-  if (tag) term.lang = tag;
-  term.dir = 'auto';
-  article.append(term);
-  if (card.reading) {
-    const reading = textElement('p', 'card-reading', card.reading);
-    reading.dir = 'auto';
-    article.append(reading);
+// A blank sheet takes the shape of the space it has. A sheet with content keeps its shape.
+function fitSheet() {
+  const stage = $('visual-stage');
+  if (!sketchpad || !stage.clientHeight) return;
+  if (sketchpad.isEmpty) {
+    const toolsBeside = getComputedStyle(stage).flexDirection === 'row';
+    const width = stage.clientWidth - (toolsBeside ? 106 : 0);
+    const height = Math.max(1, stage.clientHeight - (toolsBeside ? 0 : 62));
+    const ratio = Math.min(1.6, Math.max(.85, width / height));
+    sketchpad.resize(Math.round(Math.sqrt(576000 * ratio)), Math.round(Math.sqrt(576000 / ratio)));
   }
-  if (card.meaning) {
-    const meaning = textElement('p', 'card-meaning', card.meaning);
-    const supportTag = languageTag(config?.settings?.supportLanguage || '');
-    if (supportTag) meaning.lang = supportTag;
-    meaning.dir = 'auto';
-    article.append(meaning);
+  stage.style.setProperty('--sheet', $('sketchpad').width / $('sketchpad').height);
+}
+if (typeof ResizeObserver === 'function') new ResizeObserver(fitSheet).observe($('visual-stage'));
+
+async function openSketch() {
+  try {
+    sketchpad ??= new Sketchpad($('sketchpad'), {
+      onChange(state) {
+        if (!state.empty || $('sketch-hint').dataset.empty === 'false') live.noteActivity();
+        renderSketchState(state);
+      },
+    });
+    renderSketchState({
+      empty: sketchpad.isEmpty, hasInk: sketchpad.hasInk, hasImage: sketchpad.hasImage,
+      canUndo: sketchpad.canUndo, tool: sketchpad.tool, color: sketchpad.color,
+    });
+    const ok = await live.startVideoStream(sketchpad.startStream(), {
+      source: 'sketch', ownsTrack: false, onStop: sketchpad.stopStream,
+    });
+    if (!ok) sketchpad?.stopStream();
+  } catch {
+    sketchpad?.stopStream();
+    showNotice('Could not open the sketchpad. You can keep talking.', true);
   }
-  cardNodes.set(card, article);
-  return article;
 }
 
-function renderTranscript() {
-  const ids = new Set(conversation.messages.map(message => message.id));
-  const rows = cards.filter(card => !ids.has(card.afterId)).map(renderCard);
-  for (const message of conversation.messages) {
-    let nodes = messageNodes.get(message.id);
-    if (!nodes) {
-      const row = textElement('article', `message message-${message.role}`, '');
-      row.append(textElement('span', 'message-label', message.role === 'user' ? 'You' : 'Assistant'));
-      const text = textElement('p', '', '');
-      text.dir = 'auto';
-      row.append(text);
-      nodes = { row, text };
-      messageNodes.set(message.id, nodes);
-    }
-    if (nodes.text.textContent !== message.text) nodes.text.textContent = message.text;
-    rows.push(nodes.row, ...cards.filter(card => card.afterId === message.id).map(renderCard));
-  }
-  const wanted = new Set(rows);
-  for (const child of [...$('transcript').children]) if (!wanted.has(child)) child.remove();
-  rows.forEach((row, index) => {
-    if ($('transcript').children[index] !== row) $('transcript').insertBefore(row, $('transcript').children[index] || null);
-  });
-  for (const id of messageNodes.keys()) if (!ids.has(id)) messageNodes.delete(id);
-  renderControls();
-  followTranscript();
+function loadPhotoIntoSketch(file) {
+  if (!file || !file.type?.startsWith('image/')) return;
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    URL.revokeObjectURL(url);
+    sketchpad?.setImage(img);
+    live.noteActivity();
+  };
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    showNotice('Could not load that image.', true);
+  };
+  img.src = url;
 }
 
+function destroySketch() {
+  sketchpad?.destroy();
+  sketchpad = null;
+}
+
+// Persistence
 function savedSnapshot() {
   const history = recentHistory(conversation.messages);
   const offset = conversation.messages.length - history.length;
   return {
-    config, history, hasStarted, savedAt: Date.now(),
-    ...(interviewQuestion ? { interviewQuestion } : {}),
+    config,
+    history,
+    hasStarted,
+    savedAt: Date.now(),
     cards: cards.map(({ afterId, ...card }) => ({
-      ...card, after: Math.max(-1, conversation.messages.findIndex(message => message.id === afterId) - offset),
+      ...card,
+      after: Math.max(-1, conversation.messages.findIndex(m => m.id === afterId) - offset),
     })),
   };
 }
 
 function conflictNotice() {
-  if (!storageConflict) showNotice(conflictMessage);
+  if (!storageConflict) showNotice(CONFLICT_MSG);
   storageConflict = true;
 }
 
@@ -372,14 +415,14 @@ async function persist(action, value) {
         store.observe();
         if (store.stale) { conflictNotice(); return false; }
         storageConflict = false;
-        if ($('notice').textContent === conflictMessage) showNotice('');
+        if ($('notice').textContent === CONFLICT_MSG) showNotice('');
         if (hasStarted || conversation.messages.length || cards.length) scheduleSave();
       }
     }
     return changed;
   } catch (error) {
     if (current === generation && !storageFailed) {
-      showNotice(`Could not ${action === 'clear' ? 'delete' : 'save'} text on this device. ${error.message} You can still talk and export the text.`);
+      showNotice(`Could not ${action === 'clear' ? 'clear' : 'save'} history on this device. ${error.message}`);
       storageFailed = true;
     }
     return false;
@@ -387,7 +430,7 @@ async function persist(action, value) {
 }
 
 function scheduleSave() {
-  historyDirty = true;
+  historyDirty = {};
   if (saveTimer || storageConflict) return;
   saveTimer = setTimeout(() => { saveTimer = null; void flushSave(); }, 500);
 }
@@ -396,8 +439,11 @@ function flushSave() {
   clearTimeout(saveTimer);
   saveTimer = null;
   if (!historyDirty || !config || storageConflict) return Promise.resolve();
-  historyDirty = false;
-  return persist('save', savedSnapshot());
+  // Stay dirty until the write lands, so pagehide can finish a queued save.
+  const change = historyDirty;
+  return persist('save', savedSnapshot()).then(saved => {
+    if (saved && historyDirty === change) historyDirty = false;
+  });
 }
 
 function restore() {
@@ -405,34 +451,31 @@ function restore() {
     const saved = store.read();
     if (!saved) return;
     const savedAt = Number(saved.savedAt);
-    if (Number.isFinite(savedAt) && savedAt > 0 && Date.now() - savedAt >= storageRetentionMs) {
+    if (Number.isFinite(savedAt) && savedAt > 0 && Date.now() - savedAt >= RETENTION_MS) {
       void persist('clear');
       return;
     }
-    if (!Array.isArray(saved.history)) throw new Error('Saved conversation text is invalid.');
+    if (!Array.isArray(saved.history)) throw new Error('Saved history is invalid.');
     config = applyConfig(saved.config);
     conversation = new Conversation(saved.history);
-    cards = Array.isArray(saved.cards) ? recentCards(saved.cards.slice(-20).flatMap(value => {
-      const { card } = validateLearningCard(value);
+    cards = Array.isArray(saved.cards) ? saved.cards.slice(-20).flatMap(value => {
+      const { card } = validateCard(value);
       if (!card) return [];
       const afterId = Number.isInteger(value.after)
         ? conversation.messages[value.after]?.id ?? null : conversation.messages.at(-1)?.id ?? null;
       return [{ ...card, afterId }];
-    })) : [];
-    if (saved.interviewQuestion !== undefined) {
-      const { question, error } = validateInterviewQuestion({ question: saved.interviewQuestion });
-      if (error) throw new Error('Saved interview question is invalid.');
-      interviewQuestion = question;
-    }
+    }) : [];
+    activeCard = cards.at(-1) ?? null;
     hasStarted = saved.hasStarted === true;
   } catch (error) {
     config = null;
     restoreFailed = true;
-    showNotice(`Could not restore the saved conversation. ${error.message} Choose Delete conversation to remove it.`);
+    showNotice(`Could not restore saved history. ${error.message} Open Transcript → Clear to reset.`);
   }
 }
 
 function resetConversation() {
+  destroySketch();
   generation++;
   clearTimeout(saveTimer);
   saveTimer = null;
@@ -442,37 +485,36 @@ function resetConversation() {
   restoredCount = 0;
   conversation = new Conversation();
   cards = [];
-  interviewQuestion = '';
-  cardNodes = new WeakMap();
+  activeCard = null;
+  activity = { working: false, label: '' };
   storageConflict = storageFailed = false;
   live.setMuted(false);
-  follower.reset();
-  $('conversation-actions').open = false;
+  setOrbLevels({ user: 0, assistant: 0, speaker: 'idle' });
 }
 
 function start(resume = false) {
   if (live.connection || resetting) return;
   if (resume && !canContinue()) return;
   if ($('settings-dialog').open) $('settings-dialog').close();
+  if ($('transcript-dialog').open) $('transcript-dialog').close();
   showNotice('');
   if (!resume) {
     const selected = readConfig();
     resetConversation();
     config = selected;
-    renderTranscript();
+    renderFeedAndCaption();
     void persist('claim', savedSnapshot());
-  } else if (!config) return;
+  } else config = readConfig();
   const history = resume ? recentHistory(conversation.messages) : [];
   restoredCount = history.length;
   conversation.beginTransport();
-  follower.reset();
   return live.start(config, history, { opening: !hasStarted && !history.length });
 }
 
-async function deleteConversation() {
+async function clearConversation() {
   if (resetting) return;
   resetting = true;
-  renderControls();
+  render();
   await live.stop();
   clearTimeout(saveTimer);
   saveTimer = null;
@@ -483,8 +525,8 @@ async function deleteConversation() {
   if (deleted) showNotice('');
   live.setState('idle');
   resetting = false;
-  renderTranscript();
-  $('start').focus();
+  renderFeedAndCaption();
+  render();
 }
 
 function observeHistory() {
@@ -500,108 +542,216 @@ function observeHistory() {
   }
 }
 
-document.querySelectorAll('[data-mode]').forEach(button => {
+// Erasing a conversation cannot be undone, so it takes a second, separate tap.
+// Taps do not move focus on iOS, so blur alone cannot disarm the question.
+function confirmTap(id, question, action) {
+  const button = $(id), label = button.textContent;
+  let armedAt = 0, timer;
+  const disarm = () => {
+    clearTimeout(timer);
+    armedAt = 0;
+    button.textContent = label;
+  };
+  document.addEventListener('pointerdown', event => { if (event.target !== button) disarm(); });
+  $('transcript-dialog').addEventListener('close', disarm);
+  button.addEventListener('blur', disarm);
   button.addEventListener('click', () => {
-    if ((!live.connection || live.state === 'closing') && !resetting) { chooseMode(button.dataset.mode); renderControls(); }
+    if (!armedAt) {
+      armedAt = Date.now();
+      button.textContent = question;
+      timer = setTimeout(disarm, 5000);
+    } else if (Date.now() - armedAt > 500) { // a double tap is not a confirmation
+      disarm();
+      action();
+    }
   });
+}
+
+// Event bindings
+$('orb-button').addEventListener('click', () => { void start(canContinue()); });
+$('continue-btn').addEventListener('click', () => { void start(true); });
+confirmTap('fresh-btn', 'Erase and start?', () => { void start(false); });
+$('cancel-btn').addEventListener('click', () => { void live.stop(); });
+$('end-btn').addEventListener('click', () => { void live.stop().then(flushSave); });
+$('mute-btn').addEventListener('click', () => live.setMuted(!live.muted));
+
+$('camera-btn').addEventListener('click', () => {
+  if (live.videoState.source === 'camera') void live.stopVideo();
+  else if (live.videoState.pending === 'camera') live.cancelVideoRequest();
+  else void live.startCamera();
 });
-$('settings').addEventListener('input', () => renderControls());
-$('settings').addEventListener('change', () => renderControls());
-$('open-settings').addEventListener('click', () => {
-  if (!$('settings-dialog').open) $('settings-dialog').showModal();
+$('screen-btn').addEventListener('click', () => {
+  if (live.videoState.source === 'screen') void live.stopVideo();
+  else if (live.videoState.pending === 'screen') live.cancelVideoRequest();
+  else void live.startScreen();
+});
+$('sketch-btn').addEventListener('click', () => {
+  if (live.videoState.source === 'sketch') void live.stopVideo();
+  else void openSketch();
+});
+$('flip-camera').addEventListener('click', () => { void live.flipCamera(); });
+$('stop-visual').addEventListener('click', () => {
+  const { source } = live.videoState;
+  void live.stopVideo().then(() => $(`${source}-btn`)?.focus());
+});
+
+$('note-btn').addEventListener('click', () => {
+  const open = $('note-form').hidden;
+  $('note-form').hidden = !open;
+  $('note-btn').setAttribute('aria-pressed', String(open));
+  if (open) $('note-input').focus();
+});
+$('note-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const text = $('note-input').value.trim();
+  if (!text) return;
+  if (live.sendNote(text)) {
+    conversation.addLocal('user', text);
+    renderFeedAndCaption();
+    scheduleSave();
+    $('note-input').value = '';
+    $('note-form').hidden = true;
+    $('note-btn').setAttribute('aria-pressed', 'false');
+    if (window.matchMedia?.('(hover: hover)').matches) $('note-btn').focus();
+  }
+});
+$('note-input').addEventListener('keydown', event => {
+  if (event.key === 'Escape') {
+    $('note-form').hidden = true;
+    $('note-btn').setAttribute('aria-pressed', 'false');
+    $('note-btn').focus();
+  }
+});
+
+// Sketch controls + paste/drop photo
+document.querySelectorAll('[data-ink]').forEach(btn => {
+  btn.addEventListener('click', () => sketchpad?.setColor(btn.dataset.ink));
+});
+$('sketch-eraser').addEventListener('click', () => {
+  if (sketchpad) sketchpad.setTool(sketchpad.tool === 'eraser' ? 'pen' : 'eraser');
+});
+$('sketch-undo').addEventListener('click', () => sketchpad?.undo());
+$('sketch-clear').addEventListener('click', () => sketchpad?.clear());
+$('sketch-photo').addEventListener('click', () => $('sketch-photo-input').click());
+$('sketch-photo-input').addEventListener('change', event => {
+  const file = event.target.files?.[0];
+  if (file) loadPhotoIntoSketch(file);
+  event.target.value = '';
+});
+$('sketch-wrap').addEventListener('dragover', event => { event.preventDefault(); });
+$('sketch-wrap').addEventListener('drop', event => {
+  event.preventDefault();
+  const file = event.dataTransfer?.files?.[0];
+  if (file) loadPhotoIntoSketch(file);
+});
+document.addEventListener('paste', event => {
+  if (live.videoState.source !== 'sketch') return;
+  const item = [...(event.clipboardData?.items || [])].find(entry => entry.type?.startsWith('image/'));
+  const file = item?.getAsFile?.();
+  if (file) loadPhotoIntoSketch(file);
+});
+
+// Card actions
+$('card-replay').addEventListener('click', () => {
+  if (activeCard?.kind === 'phrase') live.repeatPhrase(activeCard);
+});
+$('card-dismiss').addEventListener('click', () => {
+  activeCard = null;
+  render();
+});
+
+// Presets & dialogs
+const handlePresetSelect = next => {
+  if (live.connection && live.state !== 'closing') return;
+  if (resetting) return;
+  selectPreset(next);
+  render();
+};
+document.querySelectorAll('[data-preset]').forEach(btn => {
+  btn.addEventListener('click', () => handlePresetSelect(btn.dataset.preset));
+});
+document.querySelectorAll('[data-setting-preset]').forEach(btn => {
+  btn.addEventListener('click', () => handlePresetSelect(btn.dataset.settingPreset));
+});
+
+const openSettings = () => {
+  const dialog = $('settings-dialog');
+  if (!dialog.open) dialog.showModal();
+};
+$('open-settings').addEventListener('click', openSettings);
+$('preset-pill').addEventListener('click', openSettings);
+$('preset-detail-chip').addEventListener('click', () => {
+  openSettings();
+  $(preset === 'tutor' ? 'language' : 'role').focus();
 });
 $('close-settings').addEventListener('click', () => $('settings-dialog').close());
-$('settings-dialog').addEventListener('close', () => $('open-settings').focus());
-$('start').addEventListener('click', () => { void start(live.state === 'error' && canContinue()); });
-$('continue').addEventListener('click', () => { void start(true); });
-$('fresh').addEventListener('click', () => { void start(); });
-$('end').addEventListener('click', () => { void live.stop().then(flushSave); });
-$('delete').addEventListener('click', () => { void deleteConversation(); });
-$('mute').addEventListener('click', () => live.setMuted(!live.muted));
-$('repeat-phrase').addEventListener('click', () => {
-  const card = cards.at(-1);
-  if (mode === 'tutor' && config?.mode === mode && card?.purpose !== 'question') live.repeatPhrase(card);
-});
-$('transcript-panel').addEventListener('toggle', () => {
-  followTranscript();
-  if (!$('transcript-panel').open) {
-    follower.cancel();
-    $('latest').hidden = true;
-    if (focusVisible) revealFocus();
+$('settings-fieldset').addEventListener('input', () => render());
+$('settings-fieldset').addEventListener('change', () => render());
+
+$('open-transcript').addEventListener('click', () => {
+  const dialog = $('transcript-dialog');
+  if (!dialog.open) {
+    renderTranscriptFeed(conversation.messages, cards);
+    dialog.showModal();
+    $('transcript-feed').scrollTop = $('transcript-feed').scrollHeight;
   }
 });
-$('resume-audio').addEventListener('click', () => { void live.resumePlayback(); });
-$('latest').addEventListener('click', () => follower.jump());
-document.addEventListener('pointerdown', event => {
-  if (!$('conversation-actions').contains(event.target)) $('conversation-actions').open = false;
+$('close-transcript').addEventListener('click', () => $('transcript-dialog').close());
+
+// Close dialogs on backdrop click
+for (const id of ['settings-dialog', 'transcript-dialog']) {
+  $(id).addEventListener('click', event => {
+    if (event.target === $(id)) $(id).close();
+  });
+}
+
+confirmTap('delete-btn', 'Clear all?', () => {
+  $('transcript-dialog').close();
+  void clearConversation();
 });
-document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && $('conversation-actions').open) {
-    $('conversation-actions').open = false;
-    $('conversation-actions').querySelector('summary').focus();
-  }
-});
-$('export').addEventListener('click', () => {
-  $('conversation-actions').open = false;
+$('export-btn').addEventListener('click', () => {
   const exported = new Date();
-  const displayTime = new Intl.DateTimeFormat(undefined, {
-    year: 'numeric', month: 'long', day: 'numeric',
-    hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
-  }).format(exported);
   const pad = value => String(value).padStart(2, '0');
-  const filenameTime = [
-    exported.getFullYear(), pad(exported.getMonth() + 1), pad(exported.getDate()),
-  ].join('-') + `_${pad(exported.getHours())}-${pad(exported.getMinutes())}`;
-  const sections = ['# Voice conversation', `**Exported:** ${displayTime}`];
-  const transcript = conversation.messages
-    .map(message => `## ${message.role === 'user' ? 'You' : 'Assistant'}\n\n${message.text}`)
-    .join('\n\n');
-  if (transcript) sections.push(transcript);
-  if (interviewQuestion) sections.push(`## Current interview question\n\n${interviewQuestion}`);
-  const learning = cards.filter(card => card.purpose !== 'question').map(card => {
-    const details = [`- **Language:** ${card.language}`];
-    if (card.reading) details.push(`- **Reading:** ${card.reading}`);
-    if (card.meaning) details.push(`- **Meaning:** ${card.meaning}`);
-    return `### ${card.term}\n\n${details.join('\n')}`;
-  }).join('\n\n');
-  if (learning) sections.push(`## Words to keep\n\n${learning}`);
-  const blob = new Blob([`${sections.join('\n\n')}\n`], { type: 'text/markdown;charset=utf-8' });
+  const stamp = `${exported.getFullYear()}-${pad(exported.getMonth() + 1)}-${pad(exported.getDate())}_${pad(exported.getHours())}-${pad(exported.getMinutes())}`;
+  const markdown = formatMarkdown({ messages: conversation.messages, cards, date: exported });
+  const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `voice-conversation-${filenameTime}.md`;
+  link.download = `live-conversation-${stamp}.md`;
   document.body.append(link);
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
+
+// Safari zooms on a double tap over disabled buttons and the canvas unless the page listens for it.
+document.addEventListener('dblclick', () => {});
+$('resume-audio').addEventListener('click', () => { void live.resumePlayback(); });
 window.addEventListener('storage', event => { if (event.key === storageKey || event.key === null) observeHistory(); });
-window.addEventListener('offline', () => { live.checkHealth(false); renderControls(); });
-window.addEventListener('online', () => { live.checkHealth(true); renderControls(); });
+window.addEventListener('offline', () => { live.checkHealth(false); render(); });
+window.addEventListener('online', () => { live.checkHealth(true); render(); });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') { void flushSave(); return; }
   observeHistory();
   live.checkHealth();
   if (live.connection) void live.resumePlayback();
-  renderControls();
+  const video = live.videoState;
+  if (video.active && video.source !== 'sketch') void playPreview();
+  render();
 });
 window.addEventListener('pagehide', () => {
   clearTimeout(saveTimer);
   saveTimer = null;
-  follower.cancel();
-  if (focusScrollFrame !== null) window.cancelAnimationFrame(focusScrollFrame);
-  focusScrollFrame = null;
+  stopCallTimer();
+  meter.stop();
+  try { if (historyDirty && config && !storageConflict) store.saveNow(savedSnapshot()); } catch { /* Storage is full or blocked. */ }
   void live.stop({ immediate: true });
+  destroySketch();
 });
-window.addEventListener('pageshow', () => { observeHistory(); renderControls(); });
+window.addEventListener('pageshow', () => { observeHistory(); render(); });
 
-if (typeof ResizeObserver !== 'undefined') {
-  const controls = document.querySelector('.controls');
-  new ResizeObserver(() => {
-    document.documentElement.style.setProperty('--controls-height', `${controls.offsetHeight}px`);
-    followTranscript();
-  }).observe(controls);
-}
-
+populateVoiceSelect($('voice'), preset);
 restore();
-renderTranscript();
+renderFeedAndCaption();
+render();

@@ -10,40 +10,20 @@
     "test:deployment": "node --test scripts/*.test.mjs",
     "types": "cf workers types",
     "dev": "cf dev",
-    "dev:swa": "swa start",
-    "setup:swa": "node ./scripts/setup-swa.mjs",
     "deploy": "npm run deploy:dry-run",
     "deploy:dry-run": "cf deploy --mode production --dry-run",
     "deploy:preview": "node scripts/deploy-preview.mjs",
     "deploy:preview:dry-run": "cf deploy --mode preview --dry-run",
     "deploy:production": "node ./scripts/deploy-with-domain.mjs --production",
-    "deploy:domain": "node ./scripts/deploy-with-domain.mjs --production",
-    "deploy:swa": "node ./scripts/deploy-swa.mjs"
+    "deploy:domain": "node ./scripts/deploy-with-domain.mjs --production"
   },
   "engines": {
     "node": ">=26"
   },
   "devDependencies": {
-    "@azure/static-web-apps-cli": "^2.1.0",
-    "@types/node": "^26.6.5",
-    "cf": "^1.0.0-beta.20",
-    "typescript": "^7.0.2",
-    "wrangler": "^4.151.3"
-  },
-  "overrides": {
-    "undici": "^7.30.1",
-    "@cloudflare/config": {
-      "zod": "^4.6.7"
-    },
-    "@azure/identity": {
-      "@azure/msal-node": "^7.1.0"
-    },
-    "@azure/static-web-apps-cli": {
-      "adm-zip": "^0.6.1",
-      "selfsigned": "^5.5.0",
-      "devcert": {
-        "tmp": "^0.2.7"
-      }
-    }
+    "@types/node": "^26.6.12",
+    "cf": "^1.4.0",
+    "typescript": "^7.1.2",
+    "wrangler": "^4.177.0"
   }
 }

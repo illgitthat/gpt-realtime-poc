@@ -34,6 +34,15 @@ export class Conversation {
     this.seen = new Set();
   }
 
+  addLocal(role, text) {
+    const cleaned = typeof text === 'string' ? text.trim() : '';
+    if (!cleaned || !['user', 'assistant'].includes(role)) return null;
+    const message = { id: ++this.nextId, role, text: cleaned, fragments: [], start: null, end: null, transport: this.transport };
+    this.messages.push(message);
+    this.#trim();
+    return message;
+  }
+
   append(event) {
     const role = event.type === 'session.input_transcript.delta' ? 'user'
       : event.type === 'session.output_transcript.delta' ? 'assistant' : null;
@@ -50,15 +59,16 @@ export class Conversation {
       const candidate = this.messages[i];
       if (candidate.transport !== this.transport || candidate.role !== role) continue;
       if (start === null) {
-        if (i === this.messages.length - 1) message = candidate;
+        if (i === this.messages.length - 1 && candidate.start === null) message = candidate;
         break;
       }
       if (candidate.start === null || start > candidate.end + 1400 || end < candidate.start - 1400) continue;
       const switched = this.messages.slice(i + 1).some(other =>
         other.transport === this.transport && other.role !== role &&
-        other.start !== null && other.end > candidate.end && other.end <= start &&
+        // A typed note has no timing: speech resuming after a gap is the answer to it.
+        (other.start === null ? start !== null && start > candidate.end + 300 : other.end > candidate.end && other.end <= start &&
         !(role === 'user' && other.end - other.start <= 900 && other.text.length <= 40 &&
-          !/[.!?。！？]["'”’»）)]*\s*$/u.test(candidate.text)));
+          !/[.!?。！？]["'”’»）)]*\s*$/u.test(candidate.text))));
       if (!switched) message = candidate;
       if (message) break;
     }
@@ -68,8 +78,7 @@ export class Conversation {
     }
     message.fragments.push({ delta: event.delta, start_ms: start, end_ms: end });
     message.fragments.sort((a, b) => (a.start_ms ?? Infinity) - (b.start_ms ?? Infinity));
-    // Live deltas include their own spacing; adding spaces corrupts native scripts and split words.
-    message.text = message.fragments.map(fragment => fragment.delta).join('');
+    message.text = message.fragments.map(fragment => fragment.delta).join('').trimStart();
     if (start !== null) {
       message.start = message.start === null ? start : Math.min(message.start, start);
       message.end = Math.max(message.end ?? end, end);
@@ -82,14 +91,18 @@ export class Conversation {
         this.messages.splice(position, 0, message);
       }
     }
+    this.#trim();
+    return message;
+  }
+
+  #trim() {
     while (this.messages.length > 160 || (this.messages.length > 1 && this.messages.reduce((sum, item) => sum + item.text.length, 0) > 64000)) {
       this.messages.shift();
     }
-    return message;
   }
 }
 
-const languageTags = {
+const LANGUAGE_TAGS = {
   chinese: 'zh', mandarin: 'zh', 'mandarin chinese': 'zh', '中文': 'zh', '普通话': 'zh',
   spanish: 'es', 'español': 'es', english: 'en', french: 'fr', 'français': 'fr',
   japanese: 'ja', '日本語': 'ja', korean: 'ko', '한국어': 'ko', arabic: 'ar', 'العربية': 'ar',
@@ -99,52 +112,90 @@ const languageTags = {
 };
 
 export function languageTag(language) {
-  const text = language.trim();
-  if (languageTags[text.toLowerCase()]) return languageTags[text.toLowerCase()];
+  const text = (language || '').trim();
+  if (!text) return '';
+  if (LANGUAGE_TAGS[text.toLowerCase()]) return LANGUAGE_TAGS[text.toLowerCase()];
   if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(text)) return '';
   try { return Intl.getCanonicalLocales(text)[0] || ''; } catch { return ''; }
 }
 
-export function validateLearningCard(value, { requirePurpose = false } = {}) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return { error: 'Card must be an object.' };
-  const purpose = value.purpose ?? (requirePurpose ? null : 'practice');
-  if (!['practice', 'question'].includes(purpose)) return { error: 'Invalid card purpose.' };
-  const card = { purpose };
-  for (const [key, max] of Object.entries({ language: 80, term: 200, reading: 200, meaning: 400 })) {
-    if (typeof value[key] !== 'string' || value[key].length > max) return { error: `Invalid ${key}: expected text up to ${max} characters.` };
-    card[key] = value[key].trim();
+function safeSourceUrl(raw) {
+  if (typeof raw !== 'string' || raw.length > 400) return '';
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol !== 'https:' || url.username || url.password) return '';
+    return url.toString();
+  } catch {
+    return '';
   }
-  if (!card.language || !card.term) return { error: 'Language and term must not be empty.' };
-  if (value.context !== undefined) {
-    if (typeof value.context !== 'string' || value.context.length > 80) return { error: 'Invalid practice context.' };
-    card.context = value.context.trim();
+}
+
+export function validateCard(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { error: 'Card must be an object.' };
+  if (!['note', 'phrase', 'prompt'].includes(value.kind)) return { error: 'Invalid card kind.' };
+  const limits = { eyebrow: 60, title: 240, reading: 200, body: 800, language: 60 };
+  const card = { kind: value.kind, sources: [] };
+  for (const [key, max] of Object.entries(limits)) {
+    const raw = value[key] ?? '';
+    if (typeof raw !== 'string' || raw.length > max) {
+      return { error: `Invalid ${key}: expected text up to ${max} characters.` };
+    }
+    card[key] = raw.trim();
+  }
+  if (!card.title) return { error: 'Card title must not be empty.' };
+  if (value.sources !== undefined) {
+    if (!Array.isArray(value.sources)) return { error: 'Card sources must be an array.' };
+    for (const item of value.sources.slice(0, 4)) {
+      if (!item || typeof item !== 'object') continue;
+      const url = safeSourceUrl(item.url);
+      if (!url) continue;
+      const label = typeof item.label === 'string' && item.label.trim()
+        ? item.label.trim().slice(0, 80) : new URL(url).hostname.replace(/^www\./, '');
+      card.sources.push({ label, url });
+    }
   }
   return { card };
 }
 
-export function validateInterviewQuestion(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value) ||
-      typeof value.question !== 'string' || !value.question.trim() || value.question.length > 600) {
-    return { error: 'Expected an interview question of at most 600 characters.' };
+export function runDisplayTool(item, onCard) {
+  if (item.name !== 'show_card') return { shown: false, error: 'Unknown display tool.' };
+  if (typeof item.arguments !== 'string' || item.arguments.length > 12000) {
+    return { shown: false, error: 'Invalid display arguments.' };
   }
-  return { question: value.question.trim() };
-}
-
-export function runDisplayTool(item, mode, render, renderQuestion) {
-  const isQuestion = item.name === 'show_interview_question';
-  if (!isQuestion && item.name !== 'show_learning_card') return { shown: false, error: 'Unknown display tool.' };
-  if (mode !== (isQuestion ? 'interview' : 'tutor')) return { shown: false, error: 'This display tool is not available in the current mode.' };
-  if (typeof item.arguments !== 'string' || item.arguments.length > 12000) return { shown: false, error: 'Invalid display arguments.' };
   let args;
   try { args = JSON.parse(item.arguments); } catch { return { shown: false, error: 'Display arguments are not valid JSON.' }; }
-  const { card, question, error } = isQuestion
-    ? validateInterviewQuestion(args) : validateLearningCard(args, { requirePurpose: true });
+  const { card, error } = validateCard(args);
   if (error) return { shown: false, error };
   try {
-    if (isQuestion) renderQuestion(question);
-    else render(card);
+    onCard(card);
     return { shown: true };
-  } catch (error) {
-    return { shown: false, error: `Could not display ${isQuestion ? 'question' : 'card'}: ${error.message || 'render failed'}` };
+  } catch (err) {
+    return { shown: false, error: `Could not display card: ${err.message || 'render failed'}` };
   }
+}
+
+export function formatMarkdown({ messages = [], cards = [], date = new Date() } = {}) {
+  const displayTime = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric', month: 'long', day: 'numeric',
+    hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+  }).format(date);
+  const sections = ['# Live conversation', `**Exported:** ${displayTime}`];
+  const transcript = messages
+    .map(message => `## ${message.role === 'user' ? 'You' : 'Assistant'}\n\n${message.text}`)
+    .join('\n\n');
+  if (transcript) sections.push(transcript);
+  if (cards.length) {
+    const rendered = cards.map(card => {
+      const lines = [`### ${card.title}`];
+      if (card.eyebrow) lines.push(`*${card.eyebrow}*`);
+      if (card.reading) lines.push(`- **Reading:** ${card.reading}`);
+      if (card.body) lines.push('', card.body);
+      if (card.sources?.length) {
+        lines.push('', ...card.sources.map(source => `- [${source.label}](${source.url})`));
+      }
+      return lines.join('\n');
+    }).join('\n\n');
+    sections.push(`## Cards\n\n${rendered}`);
+  }
+  return `${sections.join('\n\n')}\n`;
 }

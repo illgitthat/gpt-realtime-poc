@@ -1,10 +1,6 @@
-import liveCore from "../api/shared/live-core.js";
+import { createLiveSession, errorResponse, readJsonRequest, type LiveEnv } from "./session.ts";
 
-interface Env {
-  AZURE_OPENAI_BASE_URL?: string;
-  AZURE_OPENAI_API_KEY?: string;
-  AZURE_OPENAI_DEPLOYMENT_NAME?: string;
-  AZURE_OPENAI_REASONING_DEPLOYMENT_NAME?: string;
+interface Env extends LiveEnv {
   ASSETS: Fetcher;
 }
 
@@ -26,11 +22,11 @@ export default {
         });
       }
       try {
-        const payload = await liveCore.readJsonRequest(request);
-        const connection = await liveCore.createLiveSession({ payload, env, signal: request.signal });
+        const payload = await readJsonRequest(request);
+        const connection = await createLiveSession({ payload, env, signal: request.signal });
         return Response.json(connection, { status: 201, headers });
       } catch (error) {
-        const result = liveCore.errorResponse(error);
+        const result = errorResponse(error);
         return Response.json(result.body, { status: result.status, headers });
       }
     }

@@ -1,21 +1,27 @@
-# GPT Live Voice
+# Live (GPT-Live 1.2)
 
-Voice chat, language tutoring, and interview practice with GPT Live.
-Runs on Cloudflare Workers or Azure Static Web Apps.
+[![A paper houseplant answers a question, admires a drawing, orders coffee in Spanish and wilts in a job interview.](docs/images/live.webp)](docs/images/live.mp4)
 
-Tutor phrases, tutor questions, and interview questions stay in view while you speak.
-**Hear again** repeats the current phrase; **Transcript** opens the conversation log.
-Active sessions end after 10 minutes without user or assistant speech.
+*Houseplants are great listeners. This one talks back. [Watch with sound](docs/images/live.mp4).*
+
+Minimal full-duplex voice and vision companion built on `gpt-live-1.2` and Cloudflare Workers.
+
+- **Live voice + a flower that listens:** Tap to start talking. Outer petals open with your voice, inner petals with the assistant’s, with live captions.
+- **One-tap visual sharing:** Switch seamlessly mid-call between **Camera** (with flip), **Screen**, and an interactive **Sketchpad** (draw, paste, or drop a photo to annotate directly over WebRTC).
+- **Live visual cards & WebIQ search:** The assistant can display concise visual cards (`show_card`) for facts, formulas, language phrases (with **Hear again**), interview prompts, and clickable **Microsoft Web IQ** live web search sources.
+- **Optional presets & mid-call notes:** Starts in open **General** mode by default, with lightweight presets for **Language tutor** and **Mock interview**, 39 voices, reply pace, and a mid-call text/URL composer.
 
 <p>
-  <img src="./docs/images/voice-chat.png" width="280" alt="Voice chat with three conversation modes">
-  <img src="./docs/images/language-tutor.png" width="280" alt="Mandarin tutor with Chinese characters, pinyin, and an English meaning">
+  <img src="docs/images/voice-chat.png" width="270" alt="Start screen: a flower with a microphone, and presets for general, language tutor and mock interview">
+  <img src="docs/images/language-tutor.png" width="270" alt="Tutor card with a Chinese phrase, pinyin, its meaning and a Hear again button">
+  <img src="docs/images/sketch.png" width="270" alt="A house drawn on the sketchpad, described by the assistant in a live caption">
 </p>
+
+Active sessions end automatically after 10 minutes of inactivity (pausing while backend work runs).
 
 ## Run locally
 
-Requires Node.js 22.18+, npm, and an Azure APIM gateway with
-`/openai/v1/live/sessions` support.
+Requires Node.js 26+, npm, and an Azure APIM gateway with `/openai/v1/live/sessions` support.
 
 Create `.dev.vars`:
 
@@ -39,59 +45,23 @@ Open http://localhost:8787.
 | `AZURE_OPENAI_API_KEY` | APIM subscription key. |
 | `AZURE_OPENAI_DEPLOYMENT_NAME` | Defaults to `gpt-live-1.2`. |
 | `AZURE_OPENAI_REASONING_DEPLOYMENT_NAME` | Defaults to `gpt-6-luna`. |
+| `WEBIQ_API_KEY` | Optional server secret. Enables Microsoft Web IQ live web search and webpage reading through Responses MCP. |
+| `WEBIQ_MCP_URL` | Optional clean HTTPS endpoint. Defaults to `https://api.microsoft.ai/v3/mcp`. |
+| `INCLUDE_INPUT_AUDIO` | Optional (`true`/`false`). Forwards caller turn audio to audio-capable backend reasoning models (such as `gpt-6.3-astra`). |
 
-APIM authenticates to Foundry with managed identity.
+## Deploy (Cloudflare Workers)
 
-## Deploy
+Project commands use the Cloudflare CLI (`cf`). `wrangler.config.ts` sets the static assets directory (`./public`) and local dev port (`8787`). `npm run build` typechecks and writes Build Output to `.cloudflare/output/v1/`.
 
-### Cloudflare Workers
-
-Set your Worker names and domain in `cloudflare.config.ts` and the target checks in
-`scripts/deploy-preview.mjs` and `scripts/deploy-with-domain.mjs`.
-
-Project commands use the beta Cloudflare CLI (`cf`). Wrangler remains only as
-its build tool; `wrangler.config.ts` sets the static assets directory and local port.
-`npm run build` checks types and writes Build Output to `.cloudflare/output/v0/`.
-Production keeps existing dashboard variables.
-
-The [deployment workflow](.github/workflows/deploy-worker.yml) deploys `main`
-automatically. Manual runs default to a preview dry-run. GitHub configuration:
+The [deployment workflow](.github/workflows/deploy-worker.yml) deploys `main` automatically. Manual runs default to a preview dry-run.
 
 - Secrets: `CLOUDFLARE_API_TOKEN`, `LIVE_PREVIEW_ENV`, `LIVE_PRODUCTION_ENV`.
 - Variable: `CLOUDFLARE_ACCOUNT_ID`.
-
-Each `LIVE_*_ENV` is a JSON object containing the server variables above.
-For CLI deployment, run `npx cf auth login` (the Wrangler login is not reused)
-or export `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Export the corresponding
-`LIVE_*_ENV` in your shell. Bash is required.
 
 ```bash
 npm run deploy:preview
 npm run deploy:production  # Requires main
 ```
-
-### Azure Static Web Apps
-
-Create a Static Web App. Export the server variables, `SWA_APP_NAME`, and
-`SWA_RESOURCE_GROUP`, then configure it:
-
-```bash
-az login
-npm run setup:swa -- --apply
-```
-
-Export `SWA_CLI_DEPLOYMENT_TOKEN` with the app's deployment token:
-
-```bash
-npm run deploy:swa                  # Preview
-npm run deploy:swa -- --production  # Requires main
-```
-
-Setup targets production unless `SWA_ENVIRONMENT_NAME` names an existing preview.
-These commands read shell variables, not `.dev.vars`.
-
-For local SWA development, export the server variables and run `npm run dev:swa`.
-Requires Azure Functions tooling; serves http://localhost:4280.
 
 ## Checks
 
@@ -105,17 +75,10 @@ npm run deploy:preview:dry-run
 
 ## Structure
 
-The server creates sessions through APIM. The browser sends audio directly to the
-service over WebRTC.
-
 | Path | Purpose |
 | --- | --- |
-| `public/` | UI, audio sessions, transcripts, and local history. |
-| `api/shared/` | Session requests and prompts. |
-| `src/worker.ts` | Cloudflare adapter. |
-| `api/connect/` | Azure Functions adapter. |
-| `test/` | Client and backend tests. |
+| `src/` | Cloudflare Worker (`worker.ts`), Live session creation (`session.ts`), and prompts (`prompts.ts`). |
+| `public/` | Zero-build ES module UI, audio meter, sketchpad/photo annotator, WebRTC session, and local persistence. |
+| `test/` | Backend and client behavioral tests. |
 
 [OpenAI Live guide](https://developers.openai.com/api/docs/guides/live).
-Tutor interaction ideas inspired by
-[HeyGen's GPT Live demos](https://github.com/heygen-com/liveavatar-gpt-live-demos).
