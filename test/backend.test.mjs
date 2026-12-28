@@ -7,6 +7,7 @@ const env = {
   AZURE_OPENAI_BASE_URL: "https://gateway.example/voice/openai/v1/",
   AZURE_OPENAI_API_KEY: "test-gateway-key",
   ASSETS: { fetch: async () => new Response("asset-ok") },
+  CONNECT_LIMIT: { limit: async () => ({ success: true }) },
 };
 const sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n";
 const answer = { session: { id: "live_test" }, transport: { type: "webrtc", sdp } };
@@ -119,6 +120,16 @@ test("Worker enforces method, content-type, payload validation, and upstream err
 
   const asset = await worker.fetch(new Request("https://voice.example/"), env);
   assert.equal(await asset.text(), "asset-ok");
+});
+
+test("a visitor over the call limit is refused before a billable session is created", async t => {
+  const upstream = t.mock.method(globalThis, "fetch", async () => Response.json(answer));
+  const connect = ip => worker.fetch(new Request("https://voice.example/connect", {
+    method: "POST", headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip }, body: JSON.stringify({ sdp }),
+  }), { ...env, CONNECT_LIMIT: { limit: async ({ key }) => ({ success: key !== "203.0.113.1" }) } });
+  assert.equal((await connect("203.0.113.1")).status, 429);
+  assert.equal(upstream.mock.callCount(), 0);
+  assert.equal((await connect("203.0.113.2")).status, 201);
 });
 
 test("readJsonRequest enforces strict size limit on streamed bodies", async () => {

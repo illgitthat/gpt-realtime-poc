@@ -55,6 +55,8 @@ Project commands use the Cloudflare CLI (`cf`). `wrangler.config.ts` sets the st
 
 The [deployment workflow](.github/workflows/deploy-worker.yml) deploys `main` automatically. Manual runs default to a preview dry-run.
 
+Production is served only from its custom domain; `workers.dev` is for the preview. Each visitor can start about 5 calls a minute (`CONNECT_LIMIT` in `cloudflare.config.ts`).
+
 - Secrets: `CLOUDFLARE_API_TOKEN`, `LIVE_PREVIEW_ENV`, `LIVE_PRODUCTION_ENV`.
 - Variable: `CLOUDFLARE_ACCOUNT_ID`.
 

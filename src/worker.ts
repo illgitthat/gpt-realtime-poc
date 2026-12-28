@@ -1,7 +1,8 @@
-import { createLiveSession, errorResponse, readJsonRequest, type LiveEnv } from "./session.ts";
+import { createLiveSession, errorResponse, readJsonRequest, RequestError, type LiveEnv } from "./session.ts";
 
 interface Env extends LiveEnv {
   ASSETS: Fetcher;
+  CONNECT_LIMIT: RateLimit;
 }
 
 const corsHeaders = {
@@ -22,6 +23,8 @@ export default {
         });
       }
       try {
+        const { success } = await env.CONNECT_LIMIT.limit({ key: request.headers.get("CF-Connecting-IP") ?? "unknown" });
+        if (!success) throw new RequestError("Too many calls started. Wait a minute and try again.", 429);
         const payload = await readJsonRequest(request);
         const connection = await createLiveSession({ payload, env, signal: request.signal });
         return Response.json(connection, { status: 201, headers });

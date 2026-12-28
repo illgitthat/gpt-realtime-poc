@@ -195,7 +195,7 @@ test("installed cf builds isolated targets with atomic stdin secrets without log
         assert.equal(built.name, preview ? "gpt-realtime-poc-live-preview" : "gpt-realtime-poc");
         assert.deepEqual(built.domains, preview ? [] : ["voice.adamcbloom.com"]);
         assert.deepEqual(built.triggers, []);
-        assert.equal(built.workersDev, true);
+        assert.equal(built.workersDev, preview);
         if (!preview) {
           assert.deepEqual(built.unsafe.metadata.keep_bindings, ["secret_text", "secret_key", "plain_text", "json"]);
         }
