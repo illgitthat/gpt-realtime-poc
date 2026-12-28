@@ -56,6 +56,19 @@ export default {
         return Response.json(result.body, { status: result.status, headers });
       }
     }
+    if (url.pathname === "/ended" && request.method === "POST") {
+      try {
+        const visitor = request.headers.get("CF-Connecting-IP") ?? "unknown";
+        const { ok } = await ctx.exports.CallLimiter.getByName(`ended ${visitor}`).fetch(request.url);
+        if (!ok) return new Response(null, { status: 429 });
+        const report = await readJsonRequest(request) as Record<string, unknown> | null;
+        const fields = ["session", "reason", "code", "filtered", "connection", "seconds", "restored"];
+        console.log("Call ended", Object.fromEntries(fields.map(key => [key, String(report?.[key] ?? "").slice(0, 200)])));
+        return new Response(null, { status: 204 });
+      } catch (error) {
+        return new Response(null, { status: errorResponse(error).status });
+      }
+    }
     return env.ASSETS.fetch(request);
   },
 };

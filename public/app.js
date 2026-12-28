@@ -38,6 +38,8 @@ let saveTimer = null;
 let callTimer = null;
 let callStartedAt = 0;
 let restoredCount = 0;
+// Messages up to this ID set off the content filter. Sending them again would end the next call too.
+let filteredThrough = 0;
 let generation = 0;
 let focusLost = false;
 
@@ -84,6 +86,10 @@ function selectPreset(next) {
   preset = next;
   populateVoiceSelect($('voice'), preset);
   renderPresetIndicators(preset, readConfig().settings);
+}
+
+function usableMessages() {
+  return conversation.messages.filter(message => message.id > filteredThrough);
 }
 
 function canContinue() {
@@ -165,6 +171,10 @@ const live = new LiveSession({
   },
   onClosed({ confirmed }) {
     if (!confirmed) console.warn('Live session closed without final usage confirmation.');
+  },
+  onFiltered() {
+    filteredThrough = conversation.nextId;
+    scheduleSave();
   },
   onIdle() {
     showNotice('Session ended after 10 minutes of inactivity.');
@@ -390,6 +400,7 @@ function savedSnapshot() {
     config,
     history,
     hasStarted,
+    filtered: Math.max(0, history.length - usableMessages().length),
     savedAt: Date.now(),
     cards: cards.map(({ afterId, ...card }) => ({
       ...card,
@@ -467,6 +478,7 @@ function restore() {
     }) : [];
     activeCard = cards.at(-1) ?? null;
     hasStarted = saved.hasStarted === true;
+    filteredThrough = Number(saved.filtered) || 0;
   } catch (error) {
     config = null;
     restoreFailed = true;
@@ -483,6 +495,7 @@ function resetConversation() {
   config = null;
   hasStarted = false;
   restoredCount = 0;
+  filteredThrough = 0;
   conversation = new Conversation();
   cards = [];
   activeCard = null;
@@ -505,7 +518,7 @@ function start(resume = false) {
     renderFeedAndCaption();
     void persist('claim', savedSnapshot());
   } else config = readConfig();
-  const history = resume ? recentHistory(conversation.messages) : [];
+  const history = resume ? recentHistory(usableMessages()) : [];
   restoredCount = history.length;
   conversation.beginTransport();
   return live.start(config, history, { opening: !hasStarted && !history.length });
