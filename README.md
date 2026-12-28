@@ -51,7 +51,7 @@ Open http://localhost:8787.
 
 ## Deploy (Cloudflare Workers)
 
-Project commands use the beta Cloudflare CLI (`cf`). `wrangler.config.ts` sets the static assets directory (`./public`) and local dev port (`8787`). `npm run build` typechecks and writes Build Output to `.cloudflare/output/v0/`.
+Project commands use the Cloudflare CLI (`cf`). `wrangler.config.ts` sets the static assets directory (`./public`) and local dev port (`8787`). `npm run build` typechecks and writes Build Output to `.cloudflare/output/v1/`.
 
 The [deployment workflow](.github/workflows/deploy-worker.yml) deploys `main` automatically. Manual runs default to a preview dry-run.
 

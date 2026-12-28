@@ -21,15 +21,9 @@
     "node": ">=26"
   },
   "devDependencies": {
-    "@types/node": "^26.6.5",
-    "cf": "^1.0.0-beta.20",
-    "typescript": "^7.0.2",
-    "wrangler": "^4.151.3"
-  },
-  "overrides": {
-    "undici": "^7.30.1",
-    "@cloudflare/config": {
-      "zod": "^4.6.7"
-    }
+    "@types/node": "^26.6.12",
+    "cf": "^1.4.0",
+    "typescript": "^7.1.2",
+    "wrangler": "^4.177.0"
   }
 }

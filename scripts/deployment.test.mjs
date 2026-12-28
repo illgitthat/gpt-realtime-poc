@@ -190,7 +190,7 @@ test("installed cf builds isolated targets with atomic stdin secrets without log
         for (const value of Object.values(readRuntimeEnv(settings))) {
           assert.ok(!output.includes(value), "cf must hide supplied runtime values");
         }
-        const built = JSON.parse(readFileSync(new URL("../.cloudflare/output/v0/workers/default/worker.config.json", import.meta.url), "utf8"));
+        const built = JSON.parse(readFileSync(new URL("../.cloudflare/output/v1/workers/default/worker.config.json", import.meta.url), "utf8"));
         const preview = deploy === deployPreview;
         assert.equal(built.name, preview ? "gpt-realtime-poc-live-preview" : "gpt-realtime-poc");
         assert.deepEqual(built.domains, preview ? [] : ["voice.adamcbloom.com"]);
